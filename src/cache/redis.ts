@@ -8,10 +8,13 @@ interface DirtyMeta {
 	key: string;
 }
 
-interface RedisClient {
+export interface RedisClient {
 	getBuffer(key: string): Promise<Buffer | null>;
 	setex(key: string, ttlSeconds: number, value: Buffer): Promise<unknown>;
+	set?(key: string, value: Buffer): Promise<unknown>;
+	expire?(key: string, ttlSeconds: number): Promise<unknown>;
 	del(key: string): Promise<unknown>;
+	quit?(): Promise<unknown>;
 }
 
 /**
@@ -40,6 +43,21 @@ export class RedisStore implements CacheStore {
 	async set(cacheKey: string, value: Buffer): Promise<void> {
 		const ttlSeconds = Math.ceil(this.opts.ttlMs / 1000);
 		await this.client.setex(cacheKey, ttlSeconds, value);
+	}
+
+	async writeDirty(
+		cacheKey: string,
+		root: ParsedRoot,
+		key: string,
+		value: Buffer,
+	): Promise<void> {
+		if (this.client.set) {
+			await this.client.set(cacheKey, value);
+		} else {
+			const ttlSeconds = Math.ceil(this.opts.ttlMs / 1000);
+			await this.client.setex(cacheKey, ttlSeconds, value);
+		}
+		this.markDirty(cacheKey, root, key);
 	}
 
 	markDirty(cacheKey: string, root: ParsedRoot, key: string): void {
@@ -73,7 +91,21 @@ export class RedisStore implements CacheStore {
 			clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
 		}
-		await this.doFlush();
+		const failed = await this.doFlush();
+		if (failed.length > 0) {
+			throw new Error(
+				`Failed to flush ${failed.length} dirty cache entries: ${failed.join(", ")}`,
+			);
+		}
+	}
+
+	/** Cancels the debounce timer and closes the Redis connection if supported. */
+	async dispose(): Promise<void> {
+		if (this.debounceTimer !== null) {
+			clearTimeout(this.debounceTimer);
+			this.debounceTimer = null;
+		}
+		await this.client.quit?.();
 	}
 
 	private scheduleFlush(): void {
@@ -84,23 +116,48 @@ export class RedisStore implements CacheStore {
 		}, this.opts.syncDebounceMs);
 	}
 
-	private async doFlush(): Promise<void> {
+	private async doFlush(): Promise<string[]> {
 		const entries = [...this.dirtyMap.entries()];
-		this.dirtyMap.clear();
-		await Promise.all(
-			entries.map(async ([cacheKey, { root, key }]) => {
-				const buffer = await this.get(cacheKey);
-				if (buffer !== null) {
-					await this.provider.putObject(root, key, buffer);
+		const failed: string[] = [];
+		const ttlSeconds = Math.ceil(this.opts.ttlMs / 1000);
+		await Promise.allSettled(
+			entries.map(async ([cacheKey, meta]) => {
+				try {
+					const buffer = await this.get(cacheKey);
+					if (buffer !== null) {
+						await this.provider.putObject(meta.root, meta.key, buffer);
+					}
+					if (this.dirtyMap.get(cacheKey) === meta) {
+						this.dirtyMap.delete(cacheKey);
+						try {
+							await this.client.expire?.(cacheKey, ttlSeconds);
+						} catch {
+							// Upload already succeeded; ignore best-effort TTL re-application error
+						}
+					}
+				} catch (err) {
+					failed.push(cacheKey);
+					console.error(
+						JSON.stringify({
+							timestamp: new Date().toISOString(),
+							level: "error",
+							event: "cache_flush_error",
+							store: "redis",
+							cacheKey,
+							key: meta.key,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+					);
 				}
 			}),
 		);
+		return failed;
 	}
 }
 
 /**
  * Loads ioredis at runtime (optional peer dep) and returns a RedisStore.
- * Exits with code 1 and install instructions if ioredis is not installed.
+ * Throws an Error with install instructions if ioredis is not installed.
  *
  * @param caPem - Custom CA certificate (PEM) for TLS verification. Only used
  *   when `redisUrl` starts with `rediss://` and a private/self-signed CA is
@@ -111,6 +168,12 @@ export async function createRedisStore(
 	redisUrl: string,
 	opts: { ttlMs: number; syncDebounceMs: number },
 	caPem?: Buffer,
+	importIoredis: () => Promise<{
+		default: new (
+			url: string,
+			options?: Record<string, unknown>,
+		) => RedisClient;
+	}> = () => import("ioredis"),
 ): Promise<RedisStore> {
 	let ioredis: {
 		default: new (
@@ -119,13 +182,12 @@ export async function createRedisStore(
 		) => RedisClient;
 	};
 	try {
-		ioredis = await import("ioredis");
-	} catch {
-		console.error(
-			"Error: --cache-store redis requires ioredis.\n" +
-				"Install it: bun add ioredis",
+		ioredis = await importIoredis();
+	} catch (err) {
+		throw new Error(
+			"--cache-store redis requires ioredis. Install it: bun add ioredis",
+			{ cause: err },
 		);
-		process.exit(1);
 	}
 	const tlsOptions =
 		caPem && redisUrl.startsWith("rediss://") ? { tls: { ca: caPem } } : {};

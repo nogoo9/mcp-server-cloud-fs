@@ -19,7 +19,11 @@ const ctx = (
 		getObject: mock(async () => Buffer.from(FIVE_LINES)),
 	}),
 	cache = makeCache(),
-	opts: { enableDelete?: boolean; grepMaxObjects?: number } = {},
+	opts: {
+		enableDelete?: boolean;
+		grepMaxObjects?: number;
+		grepMaxFileBytes?: number;
+	} = {},
 ) => ({ vfs: makeVfs(provider, cache), roots, ...opts });
 
 type T = { text: string };
@@ -122,6 +126,32 @@ describe("handleGrepFile", () => {
 		);
 		expect(result.isError).toBe(true);
 	});
+
+	it("rejects ReDoS patterns and enforces grepMaxFileBytes cap", async () => {
+		const redosRes = await handleGrepFile(
+			{ path: "s3://test-bucket/file.txt", pattern: "(a+)+" },
+			ctx(),
+		);
+		expect(redosRes.isError).toBe(true);
+		expect((redosRes.content[0]! as T).text).toContain(
+			"Invalid or unsafe regex",
+		);
+
+		const provider = makeProvider({
+			headObject: mock(async (_r, key) => ({
+				key,
+				size: 100,
+				lastModified: new Date(),
+			})),
+		});
+		const bigRes = await handleGrepFile(
+			{ path: "s3://test-bucket/big.txt", pattern: "alpha" },
+			ctx(provider, makeCache(), { grepMaxFileBytes: 50 }),
+		);
+		expect(bigRes.isError).toBe(true);
+		expect((bigRes.content[0]! as T).text).toContain("maximum grep size");
+		expect(provider.getObject).not.toHaveBeenCalled();
+	});
 });
 
 describe("handleGrepFiles", () => {
@@ -195,6 +225,49 @@ describe("handleGrepFiles", () => {
 			ctx(provider),
 		);
 		expect((result.content[0]! as T).text).toContain("No files matched");
+	});
+
+	it("rejects unsafe regex, silently clamps max_objects to server ceiling, skips oversized files, and bounds concurrency", async () => {
+		const unsafe = await handleGrepFiles(
+			{ path: "s3://test-bucket", pattern: "(a+)+" },
+			ctx(),
+		);
+		expect(unsafe.isError).toBe(true);
+
+		let active = 0;
+		let peakActive = 0;
+		const objects = Array.from({ length: 20 }, (_, i) => ({
+			key: `f${i}.txt`,
+			size: i === 0 ? 6 * 1024 * 1024 : 10,
+			lastModified: new Date(),
+		}));
+		const provider = makeProvider({
+			listObjects: mock(async () => ({ objects, prefixes: [] })),
+			getObject: mock(async () => {
+				active++;
+				peakActive = Math.max(peakActive, active);
+				await Bun.sleep(5);
+				active--;
+				return Buffer.from("match");
+			}),
+		});
+
+		// Request max_objects=50 when server ceiling is 12 -> clamped to 12, forwards maxKeys=24
+		const res = await handleGrepFiles(
+			{ path: "s3://test-bucket", pattern: "match", max_objects: 50 },
+			ctx(provider, makeCache(), { grepMaxObjects: 12 }),
+		);
+		expect(provider.listObjects).toHaveBeenCalledWith(
+			roots[0],
+			"",
+			undefined,
+			24,
+		);
+		expect(peakActive).toBeLessThanOrEqual(8);
+		const text = (res.content[0]! as T).text;
+		expect(text).toContain("capped at 12");
+		expect(text).toContain("[skipped 1 files > 5 MB]");
+		expect(text).not.toContain("f0.txt");
 	});
 });
 

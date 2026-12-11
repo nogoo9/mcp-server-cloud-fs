@@ -99,6 +99,49 @@ describe("applyUnifiedDiff", () => {
 		const result = applyUnifiedDiff(content, hunks);
 		expect(result).toBe("first\nSECOND\nthird\nfourth\nfifth");
 	});
+
+	test("handles interleaved context lines inside one hunk without corrupting order", () => {
+		const content = "a\nb\nc\nd\ne";
+		const hunks = parseUnifiedDiff(`@@ -1,5 +1,5 @@
+ a
+-b
++B
+ c
+-d
++D
+ e`);
+		expect(applyUnifiedDiff(content, hunks)).toBe("a\nB\nc\nD\ne");
+	});
+
+	test("inserts lines into an empty file with @@ -0,0 +1,2 @@", () => {
+		const hunks = parseUnifiedDiff(`@@ -0,0 +1,2 @@
++line1
++line2
+`);
+		expect(applyUnifiedDiff("", hunks)).toBe("line1\nline2");
+	});
+
+	test("throws on context or removal mismatch and out-of-bounds hunk", () => {
+		const hunks = parseUnifiedDiff(`@@ -1,3 +1,3 @@
+ wrong-context
+-b
++B
+ c`);
+		expect(() => applyUnifiedDiff("a\nb\nc", hunks)).toThrow(
+			"context mismatch",
+		);
+
+		const badRemove = parseUnifiedDiff(`@@ -1,2 +1,2 @@
+ a
+-not-b
++B`);
+		expect(() => applyUnifiedDiff("a\nb", badRemove)).toThrow("Patch mismatch");
+
+		const oob = parseUnifiedDiff(`@@ -20,1 +20,1 @@
+-x
++y`);
+		expect(() => applyUnifiedDiff("a\nb", oob)).toThrow("out of bounds");
+	});
 });
 
 describe("parseLineReplace", () => {
@@ -147,6 +190,25 @@ describe("applyLineReplace", () => {
 			{ startLine: 2, endLine: 2, replacement: "b1\nb2\nb3" },
 		]);
 		expect(result).toBe("a\nb1\nb2\nb3\nc");
+	});
+
+	test("throws on out-of-bounds or overlapping line_replace ranges", () => {
+		expect(() =>
+			applyLineReplace("a\nb", [
+				{ startLine: 0, endLine: 1, replacement: "x" },
+			]),
+		).toThrow("out of bounds");
+		expect(() =>
+			applyLineReplace("a\nb", [
+				{ startLine: 1, endLine: 5, replacement: "x" },
+			]),
+		).toThrow("out of bounds");
+		expect(() =>
+			applyLineReplace("a\nb\nc", [
+				{ startLine: 1, endLine: 2, replacement: "x" },
+				{ startLine: 2, endLine: 3, replacement: "y" },
+			]),
+		).toThrow("Overlapping");
 	});
 });
 

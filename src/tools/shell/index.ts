@@ -18,6 +18,8 @@ type Ctx = {
 	vfs: VirtualFS;
 	roots: ParsedRoot[];
 	enableDelete?: boolean;
+	grepMaxObjects?: number;
+	grepMaxFileBytes?: number;
 };
 
 type TextToolResult = {
@@ -161,6 +163,8 @@ export async function handleShell(
 			vfs: ctx.vfs,
 			roots: ctx.roots,
 			enableDelete: ctx.enableDelete,
+			grepMaxObjects: ctx.grepMaxObjects,
+			grepMaxFileBytes: ctx.grepMaxFileBytes,
 		};
 		const result = await executeShell(args.command, shellCtx);
 		return ok(result);

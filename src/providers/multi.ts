@@ -82,12 +82,19 @@ export class MultiProvider implements StorageProvider {
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
-		return this.resolve(root).listObjects(root, prefix, delimiter);
+		return this.resolve(root).listObjects(root, prefix, delimiter, maxKeys);
 	}
 
 	async createPrefix(root: ParsedRoot, prefix: string): Promise<void> {
 		return this.resolve(root).createPrefix(root, prefix);
+	}
+
+	async close(): Promise<void> {
+		for (const p of this.providers.values()) {
+			await p.close?.();
+		}
 	}
 
 	// -- Optional capability delegation --

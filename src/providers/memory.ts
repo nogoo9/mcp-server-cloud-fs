@@ -1,6 +1,7 @@
 // src/providers/memory.ts
 // Fully in-process storage provider for demos and tests. Zero dependencies.
 
+import { createHash } from "node:crypto";
 import { inferContentType } from "./content-type.js";
 import type {
 	ListResult,
@@ -100,6 +101,7 @@ export class MemoryProvider implements StorageProvider {
 			size: obj.content.length,
 			lastModified: obj.lastModified,
 			contentType: obj.contentType,
+			etag: createHash("sha256").update(obj.content).digest("hex"),
 		};
 	}
 
@@ -107,6 +109,7 @@ export class MemoryProvider implements StorageProvider {
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
 		const bucketPrefix = `${root.bucket}/`;
 		const objects: ObjectInfo[] = [];
@@ -125,6 +128,8 @@ export class MemoryProvider implements StorageProvider {
 					continue;
 				}
 			}
+
+			if (maxKeys !== undefined && objects.length >= maxKeys) break;
 
 			objects.push({
 				key,

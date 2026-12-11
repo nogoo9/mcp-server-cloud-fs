@@ -36,7 +36,9 @@ describe("handleReadTextFile", () => {
 			{ path: "s3://test-bucket/file.txt" },
 			ctx(provider, cache),
 		);
-		expect((result.content[0]! as AsText).text).toBe("cached content");
+		const text = (result.content[0]! as AsText).text;
+		expect(text.startsWith("cached content")).toBe(true);
+		expect(text).toContain("[etag: ");
 		expect(provider.getObject).not.toHaveBeenCalled();
 	});
 
@@ -54,9 +56,12 @@ describe("handleReadTextFile", () => {
 			{ path: "s3://test-bucket/file.txt", head: 2 },
 			ctx(),
 		);
-		const lines = (result.content[0]! as AsText).text.split("\n");
+		const text = (result.content[0]! as AsText).text;
+		const body = text.split("\n\n[etag:")[0]!;
+		const lines = body.split("\n");
 		expect(lines).toHaveLength(2);
 		expect(lines[0]).toBe("line1");
+		expect(text).toContain("[etag: ");
 	});
 
 	it("returns last N lines when tail is specified", async () => {
@@ -64,9 +69,12 @@ describe("handleReadTextFile", () => {
 			{ path: "s3://test-bucket/file.txt", tail: 2 },
 			ctx(),
 		);
-		const lines = (result.content[0]! as AsText).text.split("\n");
+		const text = (result.content[0]! as AsText).text;
+		const body = text.split("\n\n[etag:")[0]!;
+		const lines = body.split("\n");
 		expect(lines).toHaveLength(2);
 		expect(lines[1]).toBe("line5");
+		expect(text).toContain("[etag: ");
 	});
 
 	it("returns error for path outside allowed roots", async () => {

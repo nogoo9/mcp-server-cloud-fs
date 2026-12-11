@@ -2,6 +2,7 @@
 // SQLite-backed storage provider.
 // Supports bun:sqlite (Bun) and better-sqlite3 (Node.js).
 
+import { createHash } from "node:crypto";
 import { inferContentType } from "./content-type.js";
 import type {
 	ListResult,
@@ -200,9 +201,10 @@ export class SqliteProvider implements StorageProvider {
 	async headObject(root: ParsedRoot, key: string): Promise<ObjectInfo> {
 		const row = this.db
 			.prepare(
-				"SELECT content_type, size, last_modified FROM objects WHERE bucket = ? AND key = ?",
+				"SELECT content, content_type, size, last_modified FROM objects WHERE bucket = ? AND key = ?",
 			)
 			.get(root.bucket, key) as {
+			content: Buffer | Uint8Array;
 			content_type: string;
 			size: number;
 			last_modified: string;
@@ -215,6 +217,7 @@ export class SqliteProvider implements StorageProvider {
 			size: row.size,
 			lastModified: new Date(row.last_modified),
 			contentType: row.content_type,
+			etag: createHash("sha256").update(Buffer.from(row.content)).digest("hex"),
 		};
 	}
 
@@ -222,12 +225,14 @@ export class SqliteProvider implements StorageProvider {
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
+		const escapedPrefix = prefix.replace(/[\\%_]/g, "\\$&");
 		const rows = this.db
 			.prepare(
-				"SELECT key, size, last_modified, content_type FROM objects WHERE bucket = ? AND key LIKE ? ORDER BY key",
+				"SELECT key, size, last_modified, content_type FROM objects WHERE bucket = ? AND key LIKE ? ESCAPE '\\' ORDER BY key",
 			)
-			.all(root.bucket, `${prefix}%`) as {
+			.all(root.bucket, `${escapedPrefix}%`) as {
 			key: string;
 			size: number;
 			last_modified: string;
@@ -246,6 +251,7 @@ export class SqliteProvider implements StorageProvider {
 					continue;
 				}
 			}
+			if (maxKeys !== undefined && objects.length >= maxKeys) break;
 			objects.push({
 				key: row.key,
 				size: row.size,

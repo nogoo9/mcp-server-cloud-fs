@@ -6,13 +6,13 @@
     "url": "https://github.com/nogoo9/mcp-server-cloud-fs",
     "source": "github"
   },
-  "version": "0.7.0",
+  "version": "0.7.1",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@nogoo9/mcp-server-cloud-fs",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "runtimeHint": "bunx",
       "transport": {
         "type": "stdio"
@@ -73,9 +73,9 @@
         {
           "type": "named",
           "name": "--grep-max-objects",
-          "valueHint": "1000",
-          "description": "Maximum number of objects grep_files will scan per call (default: 1000)",
-          "default": "1000"
+          "valueHint": "100",
+          "description": "Maximum number of objects grep_files will scan per call (default: 100)",
+          "default": "100"
         },
         {
           "type": "named",

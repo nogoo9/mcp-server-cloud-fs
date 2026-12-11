@@ -6,16 +6,14 @@ import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
 import type { StorageProvider } from "../providers/interface.js";
 import type { ServerContext } from "../server.js";
+import type { VirtualFS } from "../vfs.js";
+import { err, ok, type ToolResult } from "./types.js";
 
 interface VersioningCtx {
+	vfs: VirtualFS;
 	roots: ServerContext["roots"];
 	provider: StorageProvider;
 }
-
-type ToolResult = {
-	content: { type: "text"; text: string }[];
-	isError?: boolean;
-};
 
 /** Handler for list_versions. */
 export async function handleListVersions(
@@ -90,20 +88,11 @@ export async function handleRestoreVersion(
 		}
 
 		await ctx.provider.restoreObjectVersion(root, key, args.version_id);
+		await ctx.vfs.invalidate(root, key);
 
-		return {
-			content: [
-				{
-					type: "text",
-					text: `Restored ${args.path} to version ${args.version_id}`,
-				},
-			],
-		};
-	} catch (err) {
-		return {
-			content: [{ type: "text", text: `Error: ${(err as Error).message}` }],
-			isError: true,
-		};
+		return ok(`Restored ${args.path} to version ${args.version_id}`);
+	} catch (e) {
+		return err(`Error: ${(e as Error).message}`);
 	}
 }
 

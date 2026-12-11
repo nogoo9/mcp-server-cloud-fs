@@ -148,10 +148,52 @@ describe("resolveToolPath — relative paths", () => {
 		expect(result.key).toBe("data/config.json");
 	});
 
-	it("denies .. that escapes the root prefix", () => {
+	it("denies .. traversal that escapes the root prefix", () => {
 		expect(() => resolveToolPath(prefixedRoots, "../../etc/passwd")).toThrow(
 			"Access denied: path is outside allowed roots",
 		);
+	});
+
+	it("denies .. underflow above whole-bucket root", () => {
+		expect(() => resolveToolPath(rootOnlyRoots, "../secret.txt")).toThrow(
+			"Access denied: path is outside allowed roots",
+		);
+		expect(() => resolveToolPath(rootOnlyRoots, "a/../../secret.txt")).toThrow(
+			"Access denied: path is outside allowed roots",
+		);
+		expect(() =>
+			resolveToolPath(rootOnlyRoots, "s3://my-bucket/../secret.txt"),
+		).toThrow("Access denied: path is outside allowed roots");
+		expect(() =>
+			resolveToolPath(rootOnlyRoots, "s3://my-bucket/a/../../secret.txt"),
+		).toThrow("Access denied: path is outside allowed roots");
+	});
+
+	it("denies sibling prefix URI and relative bypass attempts", () => {
+		expect(() =>
+			resolveToolPath(prefixedRoots, "../data-other/file.txt"),
+		).toThrow("Access denied: path is outside allowed roots");
+		expect(() =>
+			resolveToolPath(prefixedRoots, "s3://my-bucket/data-other/file.txt"),
+		).toThrow("Access denied: path is outside allowed roots");
+	});
+
+	it("denies null bytes and backslashes", () => {
+		expect(() => resolveToolPath(rootOnlyRoots, "foo\0bar.txt")).toThrow(
+			"Access denied: path contains invalid characters",
+		);
+		expect(() =>
+			resolveToolPath(prefixedRoots, "s3://my-bucket/data/a\0b.txt"),
+		).toThrow("Access denied: path contains invalid characters");
+		expect(() => resolveToolPath(rootOnlyRoots, "..\\secret.txt")).toThrow(
+			"Access denied: path contains invalid characters",
+		);
+		expect(() => resolveToolPath(prefixedRoots, "sub\\file.txt")).toThrow(
+			"Access denied: path contains invalid characters",
+		);
+		expect(() =>
+			resolveToolPath(prefixedRoots, "s3://my-bucket/data\\secret.txt"),
+		).toThrow("Access denied: path contains invalid characters");
 	});
 
 	it("full URI still works when roots have prefix", () => {

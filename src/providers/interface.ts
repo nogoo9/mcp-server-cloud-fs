@@ -71,8 +71,11 @@ export interface StorageProvider {
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult>;
 	createPrefix(root: ParsedRoot, prefix: string): Promise<void>;
+	/** Release open client/database resources on shutdown. */
+	close?(): Promise<void> | void;
 
 	/**
 	 * Generate a presigned URL for temporary access to an object.

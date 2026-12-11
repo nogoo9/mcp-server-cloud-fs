@@ -5,31 +5,54 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { minimatch } from "minimatch";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-	enableDelete?: boolean;
-	grepMaxObjects?: number;
-};
-
-type TextToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
+type Ctx = Pick<
+	ToolContext,
+	"vfs" | "roots" | "enableDelete" | "grepMaxObjects" | "grepMaxFileBytes"
+>;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function ok(text: string): TextToolResult {
-	return { content: [{ type: "text", text }] };
+export const DEFAULT_GREP_MAX_FILE_BYTES = 5_242_880;
+const GREP_CONCURRENCY_LIMIT = 8;
+const MAX_REGEX_LENGTH = 500;
+// Detect nested or consecutive quantifiers (e.g. (a+)+, ([a-z]+)*, (a{1,5})+)
+const NESTED_QUANTIFIER_RE = /([+*]|\{\d+,?\d*\})[^()]*\)+[+*?{]/;
+
+/**
+ * Validate a user-supplied regex string for length, nested quantifiers (ReDoS),
+ * and valid RegExp syntax before compiling it.
+ */
+export function validateRegexPattern(pattern: string): void {
+	if (pattern.length > MAX_REGEX_LENGTH || NESTED_QUANTIFIER_RE.test(pattern)) {
+		throw new Error("Invalid or unsafe regex pattern");
+	}
+	try {
+		new RegExp(pattern);
+	} catch {
+		throw new Error("Invalid or unsafe regex pattern");
+	}
 }
 
-function err(text: string): TextToolResult {
-	return { isError: true, content: [{ type: "text", text }] };
+async function runWithConcurrency<T>(
+	items: readonly T[],
+	limit: number,
+	worker: (item: T) => Promise<void>,
+): Promise<void> {
+	let idx = 0;
+	const runners = Array.from(
+		{ length: Math.min(limit, items.length) },
+		async () => {
+			while (idx < items.length) {
+				const item = items[idx++]!;
+				await worker(item);
+			}
+		},
+	);
+	await Promise.allSettled(runners);
 }
 
 // ---------------------------------------------------------------------------
@@ -71,7 +94,15 @@ export async function handleGrepFile(
 	ctx: Ctx,
 ): Promise<TextToolResult> {
 	try {
+		validateRegexPattern(args.pattern);
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
+		const maxFileBytes = ctx.grepMaxFileBytes ?? DEFAULT_GREP_MAX_FILE_BYTES;
+		const st = await ctx.vfs.stat(root, key);
+		if (st.size > maxFileBytes) {
+			return err(
+				`File exceeds maximum grep size limit (${st.size} bytes > ${maxFileBytes} bytes)`,
+			);
+		}
 		const buffer = await ctx.vfs.get(root, key);
 		const flags = args.case_insensitive ? "i" : "";
 		const re = new RegExp(args.pattern, flags);
@@ -105,11 +136,24 @@ export async function handleGrepFiles(
 	ctx: Ctx,
 ): Promise<TextToolResult> {
 	try {
+		validateRegexPattern(args.pattern);
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const prefix = key ? `${key}/` : "";
-		const { objects } = await ctx.vfs.list(root, prefix);
+		const serverCeiling = ctx.grepMaxObjects ?? 100;
+		const maxObjects = Math.min(
+			args.max_objects ?? serverCeiling,
+			serverCeiling,
+		);
+		const maxFileBytes = ctx.grepMaxFileBytes ?? DEFAULT_GREP_MAX_FILE_BYTES;
+		const limitMb = Math.max(1, Math.round(maxFileBytes / (1024 * 1024)));
 
-		const maxObjects = args.max_objects ?? ctx.grepMaxObjects ?? 1000;
+		const { objects } = await ctx.vfs.list(
+			root,
+			prefix,
+			undefined,
+			maxObjects * 2,
+		);
+
 		const flags = args.case_insensitive ? "i" : "";
 		const re = new RegExp(args.pattern, flags);
 
@@ -121,16 +165,28 @@ export async function handleGrepFiles(
 			);
 		}
 
-		// Cap to maxObjects
+		// Cap to maxObjects and filter oversized objects before downloading
 		const capped = candidates.slice(0, maxObjects);
 		const truncated = candidates.length > maxObjects;
+		const eligible = capped.filter((o) => o.size <= maxFileBytes);
+		const skippedOversized = capped.length - eligible.length;
+
+		const skippedNote =
+			skippedOversized > 0
+				? `\n[skipped ${skippedOversized} files > ${limitMb} MB]`
+				: "";
+		const truncSuffix = truncated
+			? `\n\n(Results capped at ${maxObjects} objects scanned. Use max_objects up to server ceiling ${serverCeiling}.)`
+			: "";
 
 		const outputMode = args.output_mode ?? "files_with_matches";
 
 		if (outputMode === "files_with_matches") {
 			const matchingPaths: string[] = [];
-			await Promise.allSettled(
-				capped.map(async (obj) => {
+			await runWithConcurrency(
+				eligible,
+				GREP_CONCURRENCY_LIMIT,
+				async (obj) => {
 					try {
 						const buf = await ctx.vfs.get(root, obj.key);
 						const text = buf.toString("utf8");
@@ -140,44 +196,40 @@ export async function handleGrepFiles(
 					} catch {
 						// skip unreadable objects
 					}
-				}),
+				},
 			);
 
 			if (matchingPaths.length === 0) {
-				return ok(`No files matched pattern: ${args.pattern}`);
+				return ok(
+					`No files matched pattern: ${args.pattern}${skippedNote}${truncSuffix}`,
+				);
 			}
-			const suffix = truncated
-				? `\n\n(Results capped at ${maxObjects} objects scanned. Use max_objects to increase.)`
-				: "";
-			return ok(matchingPaths.sort().join("\n") + suffix);
+			return ok(matchingPaths.sort().join("\n") + skippedNote + truncSuffix);
 		}
 
 		// content mode — return matching lines with file:lineNo: prefix
 		const contentLines: string[] = [];
-		await Promise.allSettled(
-			capped.map(async (obj) => {
-				try {
-					const buf = await ctx.vfs.get(root, obj.key);
-					const lines = buf.toString("utf8").split("\n");
-					for (let i = 0; i < lines.length; i++) {
-						if (re.test(lines[i]!)) {
-							const uri = `${root.scheme}://${root.bucket}/${obj.key}`;
-							contentLines.push(`${uri}:${i + 1}:${lines[i]}`);
-						}
+		await runWithConcurrency(eligible, GREP_CONCURRENCY_LIMIT, async (obj) => {
+			try {
+				const buf = await ctx.vfs.get(root, obj.key);
+				const lines = buf.toString("utf8").split("\n");
+				for (let i = 0; i < lines.length; i++) {
+					if (re.test(lines[i]!)) {
+						const uri = `${root.scheme}://${root.bucket}/${obj.key}`;
+						contentLines.push(`${uri}:${i + 1}:${lines[i]}`);
 					}
-				} catch {
-					// skip unreadable objects
 				}
-			}),
-		);
+			} catch {
+				// skip unreadable objects
+			}
+		});
 
 		if (contentLines.length === 0) {
-			return ok(`No content matched pattern: ${args.pattern}`);
+			return ok(
+				`No content matched pattern: ${args.pattern}${skippedNote}${truncSuffix}`,
+			);
 		}
-		const suffix = truncated
-			? `\n\n(Results capped at ${maxObjects} objects scanned. Use max_objects to increase.)`
-			: "";
-		return ok(contentLines.sort().join("\n") + suffix);
+		return ok(contentLines.sort().join("\n") + skippedNote + truncSuffix);
 	} catch (e) {
 		return err((e as Error).message);
 	}
@@ -287,7 +339,7 @@ export function registerExtendedTools(server: McpServer, ctx: Ctx): void {
 				"Search all objects under a path for a regular expression. " +
 				"output_mode 'files_with_matches' (default) returns URIs of matching files; " +
 				"'content' returns matching lines prefixed with 'uri:lineNo:'. " +
-				`Scans at most max_objects objects per call (server default: ${ctx.grepMaxObjects ?? 1000}).`,
+				`Scans at most max_objects objects per call (server default: ${ctx.grepMaxObjects ?? 100}).`,
 			inputSchema: z.object({
 				path: z.string(),
 				pattern: z

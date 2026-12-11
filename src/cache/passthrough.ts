@@ -4,34 +4,27 @@ import type { ParsedRoot, StorageProvider } from "../providers/interface.js";
 import type { CacheStore } from "./interface.js";
 
 /**
- * No-op cache that writes through immediately to the provider.
+ * No-op cache marker for pass-through mode (`--no-cache`).
  *
- * Every `markDirty` call triggers an immediate `putObject` — there is
- * no buffering, TTL, or debouncing. Useful when caching is unwanted
- * but the VFS still expects a {@link CacheStore} implementation.
+ * {@link VirtualFS} checks `isPassThrough` to write directly to the provider,
+ * await `putObject`, and skip caching on reads. All {@link CacheStore} methods
+ * here are stateless no-ops so direct cache calls never buffer or trigger
+ * unawaited writes.
  *
  * @category Cache
  */
 export class PassThroughCache implements CacheStore {
-	private readonly pending = new Map<string, Buffer>();
+	readonly isPassThrough = true;
 
-	constructor(private readonly provider: StorageProvider) {}
+	constructor(readonly provider?: StorageProvider) {}
 
 	async get(_cacheKey: string): Promise<Buffer | null> {
 		return null;
 	}
 
-	async set(cacheKey: string, value: Buffer): Promise<void> {
-		this.pending.set(cacheKey, value);
-	}
+	async set(_cacheKey: string, _value: Buffer): Promise<void> {}
 
-	markDirty(cacheKey: string, root: ParsedRoot, key: string): void {
-		const buffer = this.pending.get(cacheKey);
-		this.pending.delete(cacheKey);
-		if (buffer !== undefined) {
-			void this.provider.putObject(root, key, buffer);
-		}
-	}
+	markDirty(_cacheKey: string, _root: ParsedRoot, _key: string): void {}
 
 	isDirty(_cacheKey: string): boolean {
 		return false;
@@ -39,11 +32,8 @@ export class PassThroughCache implements CacheStore {
 	dirtyEntries(): string[] {
 		return [];
 	}
-	async delete(cacheKey: string): Promise<void> {
-		this.pending.delete(cacheKey);
-	}
-	async clear(): Promise<void> {
-		this.pending.clear();
-	}
+	async delete(_cacheKey: string): Promise<void> {}
+	async clear(): Promise<void> {}
 	async flush(): Promise<void> {}
+	dispose(): void {}
 }

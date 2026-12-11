@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { BootstrapArgs } from "./bootstrap.js";
-import { buildVfs } from "./bootstrap.js";
+import { buildVfs, parseNumericFlag, seedDemoContent } from "./bootstrap.js";
 import { parseUri } from "./path-utils.js";
 import { startTui } from "./tui.js";
 
@@ -154,9 +154,24 @@ function parseArgs(argv: string[]): TuiCliArgs {
 			}
 			cacheStore = val;
 		} else if (arg === "--cache-ttl") {
-			cacheTtlMs = Number(args[++i]) * 1000;
+			try {
+				cacheTtlMs =
+					parseNumericFlag(arg, args[++i], { min: 1, max: 86400 }) * 1000;
+			} catch (err) {
+				console.error(err instanceof Error ? err.message : String(err));
+				usage();
+			}
 		} else if (arg === "--sync-debounce") {
-			syncDebounceMs = Number(args[++i]);
+			try {
+				syncDebounceMs = parseNumericFlag(arg, args[++i], {
+					min: 0,
+					max: 3_600_000,
+					integer: true,
+				});
+			} catch (err) {
+				console.error(err instanceof Error ? err.message : String(err));
+				usage();
+			}
 		} else if (arg === "--cache-dir") {
 			cacheDir = args[++i];
 		} else if (arg === "--no-cache") {
@@ -177,6 +192,12 @@ function parseArgs(argv: string[]): TuiCliArgs {
 		console.error("Error: provider and at least one root URI required.\n");
 		usage();
 	}
+	if (!noCache && syncDebounceMs >= cacheTtlMs) {
+		console.error(
+			`Error: --sync-debounce (${syncDebounceMs} ms) must be less than --cache-ttl (${cacheTtlMs} ms).`,
+		);
+		usage();
+	}
 
 	return {
 		providerName: providerName as TuiCliArgs["providerName"],
@@ -194,39 +215,6 @@ function parseArgs(argv: string[]): TuiCliArgs {
 		seedDemo,
 		...(caFile !== undefined && { caFile }),
 	};
-}
-
-// ── Seed demo content (duplicated from index.ts to avoid coupling) ────────
-
-async function seedDemoContent(
-	vfs: import("./vfs.js").VirtualFS,
-	roots: import("./providers/interface.js").ParsedRoot[],
-): Promise<void> {
-	const root = roots[0]!;
-	const files: [string, string][] = [
-		[
-			"README.md",
-			"# Cloud FS Demo\n\nWelcome! Try: ls, cat README.md, find -name '*.json'\n",
-		],
-		[
-			"config.json",
-			'{\n  "app": "cloud-fs-demo",\n  "version": "0.4.1",\n  "database": { "host": "localhost", "port": 5432 },\n  "features": { "auth": true, "cache_ttl": 300 }\n}\n',
-		],
-		[
-			"data/users.csv",
-			"id,name,email,role\n1,Alice,alice@example.com,admin\n2,Bob,bob@example.com,editor\n3,Carol,carol@example.com,viewer\n",
-		],
-		[
-			"logs/server.log",
-			"2024-01-15 08:23:01 INFO  Server started on port 3000\n2024-01-15 09:01:33 ERROR Connection timeout to redis:6379\n2024-01-15 10:02:44 ERROR Unhandled exception in /api/users\n",
-		],
-	];
-	for (const dir of ["data/", "logs/"]) {
-		await vfs.put(root, dir, Buffer.alloc(0));
-	}
-	for (const [key, content] of files) {
-		await vfs.put(root, key, Buffer.from(content, "utf8"));
-	}
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────

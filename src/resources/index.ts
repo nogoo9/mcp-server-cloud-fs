@@ -3,7 +3,18 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { resolveToolPath } from "../path-utils.js";
 import type { ServerContext } from "../server.js";
+
+export function normalizeResourceCloudPath(raw: string): string {
+	const restored = raw.replace(/^([a-z][a-z0-9]*)\/\//, "$1://");
+	if (!/^[a-z][a-z0-9]*:\/\//.test(restored)) {
+		throw new Error(
+			"Access denied: resource URI must include a valid cloud scheme",
+		);
+	}
+	return restored;
+}
 
 /**
  * Register static root resources and a browsable resource template
@@ -22,7 +33,8 @@ export function registerResources(server: McpServer, ctx: ServerContext): void {
 				mimeType: "application/json",
 			},
 			async () => {
-				const listing = await ctx.vfs.list(root, root.prefix, "/");
+				const listPrefix = root.prefix ? `${root.prefix}/` : "";
+				const listing = await ctx.vfs.list(root, listPrefix, "/");
 				const text = JSON.stringify(
 					{
 						root: root.uri,
@@ -58,88 +70,65 @@ export function registerResources(server: McpServer, ctx: ServerContext): void {
 			mimeType: "text/plain",
 		},
 		async (_uri, variables) => {
-			const cloudPath =
+			const rawCloudPath =
 				typeof variables.cloudPath === "string"
 					? variables.cloudPath
 					: Array.isArray(variables.cloudPath)
 						? variables.cloudPath.join("/")
 						: "";
 
-			// Try to match against configured roots
-			for (const root of ctx.roots) {
-				const rootUri = root.uri;
-				if (!cloudPath.startsWith(rootUri)) continue;
+			const cloudPath = normalizeResourceCloudPath(rawCloudPath);
+			const hadTrailingSlash = cloudPath.endsWith("/");
+			const { root, key } = resolveToolPath(ctx.roots, cloudPath);
+			const isDirectory = hadTrailingSlash || cloudPath === root.uri;
+			const resourceUri = `cloud-fs://${cloudPath}`;
 
-				const suffix = cloudPath.slice(rootUri.length).replace(/^\//, "");
-				const key = root.prefix
-					? suffix
-						? `${root.prefix}/${suffix}`
-						: root.prefix
-					: suffix;
-
-				// If path ends with "/" or is empty, treat as directory listing
-				if (!suffix || suffix.endsWith("/")) {
-					const listing = await ctx.vfs.list(root, key, "/");
-					const text = JSON.stringify(
-						{
-							root: rootUri,
-							path: key,
-							objects: listing.objects.map((o) => ({
-								key: o.key,
-								size: o.size,
-								lastModified: o.lastModified.toISOString(),
-								contentType: o.contentType,
-							})),
-							prefixes: listing.prefixes,
-						},
-						null,
-						2,
-					);
-					const resourceUri = `cloud-fs://${cloudPath}`;
-					return {
-						contents: [
-							{ uri: resourceUri, mimeType: "application/json", text },
-						],
-					};
-				}
-
-				// Otherwise, treat as file read
-				const buffer = await ctx.vfs.get(root, key);
-				const stat = await ctx.vfs.stat(root, key);
-				const mimeType = stat.contentType ?? "application/octet-stream";
-				const isText =
-					mimeType.startsWith("text/") ||
-					mimeType === "application/json" ||
-					mimeType === "application/xml";
-
-				const resourceUri = `cloud-fs://${cloudPath}`;
-				if (isText) {
-					return {
-						contents: [
-							{ uri: resourceUri, mimeType, text: buffer.toString("utf-8") },
-						],
-					};
-				}
-				// Binary — return as base64 blob
+			if (isDirectory) {
+				const listPrefix = key ? `${key}/` : "";
+				const listing = await ctx.vfs.list(root, listPrefix, "/");
+				const text = JSON.stringify(
+					{
+						root: root.uri,
+						path: key,
+						objects: listing.objects.map((o) => ({
+							key: o.key,
+							size: o.size,
+							lastModified: o.lastModified.toISOString(),
+							contentType: o.contentType,
+						})),
+						prefixes: listing.prefixes,
+					},
+					null,
+					2,
+				);
 				return {
-					contents: [
-						{
-							uri: resourceUri,
-							mimeType,
-							blob: buffer.toString("base64"),
-						},
-					],
+					contents: [{ uri: resourceUri, mimeType: "application/json", text }],
 				};
 			}
 
-			// No matching root
-			const resourceUri = `cloud-fs://${cloudPath}`;
+			// File read
+			const buffer = await ctx.vfs.get(root, key);
+			const stat = await ctx.vfs.stat(root, key);
+			const mimeType = stat.contentType ?? "application/octet-stream";
+			const isText =
+				mimeType.startsWith("text/") ||
+				mimeType === "application/json" ||
+				mimeType === "application/xml";
+
+			if (isText) {
+				return {
+					contents: [
+						{ uri: resourceUri, mimeType, text: buffer.toString("utf-8") },
+					],
+				};
+			}
+			// Binary — return as base64 blob
 			return {
 				contents: [
 					{
 						uri: resourceUri,
-						mimeType: "text/plain",
-						text: `Error: path "${cloudPath}" is not within any configured root.`,
+						mimeType,
+						blob: buffer.toString("base64"),
 					},
 				],
 			};

@@ -4,26 +4,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
-
-type ToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
-
-function ok(text: string): ToolResult {
-	return { content: [{ type: "text", text }] };
-}
-
-function err(text: string): ToolResult {
-	return { isError: true, content: [{ type: "text", text }] };
-}
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
+type ToolResult = TextToolResult;
 
 // ── Unified diff parser ───────────────────────────────────────────────────
 
@@ -68,15 +52,27 @@ export function parseUnifiedDiff(patch: string): Hunk[] {
 			i++;
 
 			const hunkLines: string[] = [];
+			let oldSeen = 0;
+			let newSeen = 0;
 			while (i < lines.length && !lines[i]!.startsWith("@@")) {
 				const l = lines[i]!;
-				if (
-					l.startsWith(" ") ||
-					l.startsWith("-") ||
-					l.startsWith("+") ||
-					l === ""
-				) {
+				if (l.startsWith(" ")) {
 					hunkLines.push(l);
+					oldSeen++;
+					newSeen++;
+					i++;
+				} else if (l.startsWith("-")) {
+					hunkLines.push(l);
+					oldSeen++;
+					i++;
+				} else if (l.startsWith("+")) {
+					hunkLines.push(l);
+					newSeen++;
+					i++;
+				} else if (l === "" && oldSeen < oldCount && newSeen < newCount) {
+					hunkLines.push(l);
+					oldSeen++;
+					newSeen++;
 					i++;
 				} else {
 					break;
@@ -100,38 +96,75 @@ export function parseUnifiedDiff(patch: string): Hunk[] {
 }
 
 export function applyUnifiedDiff(content: string, hunks: Hunk[]): string {
-	const originalLines = content.split("\n");
-	const result = [...originalLines];
+	let result = content.split("\n");
 	let offset = 0;
 
-	// Hunks must be applied in order, adjusting line indices by accumulated offset
+	// Hunks must be applied sequentially, verifying context/removal lines and adjusting offset
 	for (const hunk of hunks) {
-		const startIdx = hunk.oldStart - 1 + offset;
-		const removals: number[] = [];
-		const additions: string[] = [];
-
-		let lineIdx = startIdx;
-		for (const line of hunk.lines) {
-			if (line.startsWith("-")) {
-				removals.push(lineIdx);
-				lineIdx++;
-			} else if (line.startsWith("+")) {
+		if (hunk.oldStart === 0) {
+			if (hunk.oldCount !== 0 || !(result.length === 1 && result[0] === "")) {
+				throw new Error(
+					"Patch hunk out of bounds: @@ -0,0 ... @@ requires an empty file",
+				);
+			}
+			const additions: string[] = [];
+			for (const line of hunk.lines) {
+				if (!line.startsWith("+")) {
+					throw new Error(
+						`Invalid line in empty-file patch hunk: ${JSON.stringify(line)}`,
+					);
+				}
 				additions.push(line.slice(1));
+			}
+			result = additions;
+			offset += additions.length;
+			continue;
+		}
+
+		const startIdx = hunk.oldStart - 1 + offset;
+		if (startIdx < 0 || startIdx > result.length) {
+			throw new Error(
+				`Patch hunk out of bounds: line ${hunk.oldStart} exceeds file length (${result.length})`,
+			);
+		}
+
+		let consumed = 0;
+		const replacement: string[] = [];
+		for (const line of hunk.lines) {
+			if (line.startsWith("+")) {
+				replacement.push(line.slice(1));
+			} else if (line.startsWith("-")) {
+				const expected = line.slice(1);
+				if (startIdx + consumed >= result.length) {
+					throw new Error(
+						`Patch removal out of bounds at line ${startIdx + consumed + 1}`,
+					);
+				}
+				if (result[startIdx + consumed] !== expected) {
+					throw new Error(
+						`Patch mismatch at line ${startIdx + consumed + 1}: expected ${JSON.stringify(expected)}, found ${JSON.stringify(result[startIdx + consumed])}`,
+					);
+				}
+				consumed++;
 			} else if (line.startsWith(" ") || line === "") {
-				lineIdx++;
+				const expected = line.startsWith(" ") ? line.slice(1) : "";
+				if (startIdx + consumed >= result.length) {
+					throw new Error(
+						`Patch context out of bounds at line ${startIdx + consumed + 1}`,
+					);
+				}
+				if (result[startIdx + consumed] !== expected) {
+					throw new Error(
+						`Patch context mismatch at line ${startIdx + consumed + 1}: expected ${JSON.stringify(expected)}, found ${JSON.stringify(result[startIdx + consumed])}`,
+					);
+				}
+				replacement.push(expected);
+				consumed++;
 			}
 		}
 
-		// Remove lines in reverse order to preserve indices
-		for (let r = removals.length - 1; r >= 0; r--) {
-			result.splice(removals[r]!, 1);
-		}
-
-		// Insert additions at the start position (adjusted for removals)
-		const insertAt = removals.length > 0 ? removals[0]! : startIdx;
-		result.splice(insertAt, 0, ...additions);
-
-		offset += additions.length - removals.length;
+		result.splice(startIdx, consumed, ...replacement);
+		offset += replacement.length - consumed;
 	}
 
 	return result.join("\n");
@@ -194,6 +227,26 @@ export function applyLineReplace(
 	replacements: LineReplacement[],
 ): string {
 	const lines = content.split("\n");
+
+	// Validate bounds and non-overlapping ranges before mutating
+	const ascending = [...replacements].sort((a, b) => a.startLine - b.startLine);
+	for (let i = 0; i < ascending.length; i++) {
+		const r = ascending[i]!;
+		if (
+			r.startLine < 1 ||
+			r.endLine < r.startLine ||
+			r.endLine > lines.length
+		) {
+			throw new Error(
+				`Line replace range ${r.startLine}:${r.endLine} is out of bounds (1..${lines.length})`,
+			);
+		}
+		if (i > 0 && ascending[i - 1]!.endLine >= r.startLine) {
+			throw new Error(
+				`Overlapping line replace ranges: ${ascending[i - 1]!.startLine}:${ascending[i - 1]!.endLine} and ${r.startLine}:${r.endLine}`,
+			);
+		}
+	}
 
 	// Apply in reverse order to preserve line indices
 	const sorted = [...replacements].sort((a, b) => b.startLine - a.startLine);

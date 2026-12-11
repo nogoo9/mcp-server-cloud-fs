@@ -80,19 +80,20 @@ export const DEFAULT_DLP_PATTERNS: DlpPattern[] = [
  */
 export function sanitizeContent(
 	text: string,
-	patterns: DlpPattern[],
+	patterns: readonly DlpPattern[],
 ): { sanitized: string; redactionCount: number } {
 	let sanitized = text;
 	let redactionCount = 0;
 
 	for (const p of patterns) {
-		// Reset regex lastIndex for safety (since we use `g` flag)
-		p.pattern.lastIndex = 0;
-		const matches = sanitized.match(p.pattern);
-		if (matches) {
-			redactionCount += matches.length;
-			sanitized = sanitized.replace(p.pattern, p.replacement);
-		}
+		const flags = p.pattern.flags.includes("g")
+			? p.pattern.flags
+			: `${p.pattern.flags}g`;
+		const re = new RegExp(p.pattern.source, flags);
+		sanitized = sanitized.replace(re, () => {
+			redactionCount++;
+			return p.replacement;
+		});
 	}
 
 	return { sanitized, redactionCount };
@@ -108,7 +109,7 @@ export function sanitizeContent(
  */
 export function applyDlpWrapper(
 	server: McpServer,
-	patterns?: DlpPattern[],
+	patterns?: readonly DlpPattern[],
 ): void {
 	const dlpPatterns = patterns ?? DEFAULT_DLP_PATTERNS;
 	const original = server.registerTool.bind(server);

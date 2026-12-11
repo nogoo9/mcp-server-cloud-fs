@@ -87,4 +87,42 @@ describe("handleMoveFile — validation", () => {
 		);
 		expect(result.content[0]?.text).toContain("Successfully");
 	});
+
+	it("treats self-move as a non-destructive no-op and verifies source existence", async () => {
+		const provider = makeProvider({
+			getObject: mock(async () => Buffer.from("keep me")),
+		});
+		const c = ctx(provider);
+		await c.vfs.put(roots[0]!, "same.txt", Buffer.from("keep me"));
+
+		const res = await handleMoveFile(
+			{
+				source: "s3://bucket-a/same.txt",
+				destination: "s3://bucket-a/same.txt",
+			},
+			c,
+		);
+		expect(res.isError).toBeUndefined();
+		expect(res.content[0]?.text).toBe(
+			"Source and destination are identical; no changes made",
+		);
+		expect(provider.copyObject).not.toHaveBeenCalled();
+		expect(provider.deleteObject).not.toHaveBeenCalled();
+		expect((await c.vfs.get(roots[0]!, "same.txt")).toString()).toBe("keep me");
+
+		const missingProvider = makeProvider({
+			headObject: mock(async () => {
+				throw new Error("File not found: s3://bucket-a/missing.txt");
+			}),
+		});
+		const missingRes = await handleMoveFile(
+			{
+				source: "s3://bucket-a/missing.txt",
+				destination: "s3://bucket-a/missing.txt",
+			},
+			ctx(missingProvider),
+		);
+		expect(missingRes.isError).toBe(true);
+		expect(missingRes.content[0]?.text).toContain("File not found");
+	});
 });

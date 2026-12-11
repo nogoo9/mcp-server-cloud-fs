@@ -46,7 +46,7 @@ export class FilesystemStore implements CacheStore {
 		try {
 			const metaRaw = await readFile(this.metaPath(cacheKey), "utf8");
 			const meta: MetaFile = JSON.parse(metaRaw);
-			if (Date.now() > meta.expiresAt) {
+			if (!this.dirtyMap.has(cacheKey) && Date.now() > meta.expiresAt) {
 				await Promise.all([
 					unlink(this.dataPath(cacheKey)).catch(() => {}),
 					unlink(this.metaPath(cacheKey)).catch(() => {}),
@@ -102,7 +102,20 @@ export class FilesystemStore implements CacheStore {
 			clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
 		}
-		await this.doFlush();
+		const failed = await this.doFlush();
+		if (failed.length > 0) {
+			throw new Error(
+				`Failed to flush ${failed.length} dirty cache entries: ${failed.join(", ")}`,
+			);
+		}
+	}
+
+	/** Cancels the debounce timer without flushing. Call on shutdown/tests to avoid timer leaks. */
+	dispose(): void {
+		if (this.debounceTimer !== null) {
+			clearTimeout(this.debounceTimer);
+			this.debounceTimer = null;
+		}
 	}
 
 	private scheduleFlush(): void {
@@ -113,16 +126,35 @@ export class FilesystemStore implements CacheStore {
 		}, this.opts.syncDebounceMs);
 	}
 
-	private async doFlush(): Promise<void> {
+	private async doFlush(): Promise<string[]> {
 		const entries = [...this.dirtyMap.entries()];
-		this.dirtyMap.clear();
-		await Promise.all(
-			entries.map(async ([cacheKey, { root, key }]) => {
-				const buffer = await this.get(cacheKey);
-				if (buffer !== null) {
-					await this.provider.putObject(root, key, buffer);
+		const failed: string[] = [];
+		await Promise.allSettled(
+			entries.map(async ([cacheKey, meta]) => {
+				try {
+					const buffer = await this.get(cacheKey);
+					if (buffer !== null) {
+						await this.provider.putObject(meta.root, meta.key, buffer);
+					}
+					if (this.dirtyMap.get(cacheKey) === meta) {
+						this.dirtyMap.delete(cacheKey);
+					}
+				} catch (err) {
+					failed.push(cacheKey);
+					console.error(
+						JSON.stringify({
+							timestamp: new Date().toISOString(),
+							level: "error",
+							event: "cache_flush_error",
+							store: "filesystem",
+							cacheKey,
+							key: meta.key,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+					);
 				}
 			}),
 		);
+		return failed;
 	}
 }

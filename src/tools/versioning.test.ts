@@ -2,15 +2,18 @@
 import { describe, expect, it } from "bun:test";
 import { parseUri } from "../path-utils.js";
 import { MemoryProvider } from "../providers/memory.js";
+import { VirtualFS } from "../vfs.js";
+import { makeCache } from "./__test-helpers.js";
 import { handleListVersions, handleRestoreVersion } from "./versioning.js";
 
 type T = { text: string };
 
-// Fully behavioral: real MemoryProvider, no mocks.
+// Fully behavioral: real MemoryProvider + VirtualFS, no mocks.
 function ctx() {
 	const provider = new MemoryProvider();
 	const root = parseUri("mem://ver-test");
-	return { roots: [root], provider, root };
+	const vfs = new VirtualFS(provider, makeCache());
+	return { roots: [root], provider, vfs, root };
 }
 
 describe("handleListVersions", () => {
@@ -64,14 +67,13 @@ describe("handleListVersions", () => {
 });
 
 describe("handleRestoreVersion", () => {
-	it("restores an older version of an object", async () => {
+	it("restores an older version and invalidates stale VFS cache", async () => {
 		const c = ctx();
 		await c.provider.putObject(c.root, "file.txt", Buffer.from("original"));
 		await c.provider.putObject(c.root, "file.txt", Buffer.from("modified"));
 
-		// Verify current content is "modified"
-		const current = await c.provider.getObject(c.root, "file.txt");
-		expect(current.toString()).toBe("modified");
+		// Warm VFS cache with "modified"
+		expect((await c.vfs.get(c.root, "file.txt")).toString()).toBe("modified");
 
 		// Restore to v1
 		const result = await handleRestoreVersion(
@@ -82,8 +84,8 @@ describe("handleRestoreVersion", () => {
 		expect((result.content[0]! as T).text).toContain("Restored");
 		expect((result.content[0]! as T).text).toContain("v1");
 
-		// Verify content is back to "original"
-		const restored = await c.provider.getObject(c.root, "file.txt");
+		// VFS cache must be invalidated so vfs.get() sees "original"
+		const restored = await c.vfs.get(c.root, "file.txt");
 		expect(restored.toString()).toBe("original");
 	});
 

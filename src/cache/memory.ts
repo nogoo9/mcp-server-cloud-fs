@@ -34,7 +34,7 @@ export class MemoryStore implements CacheStore {
 	async get(cacheKey: string): Promise<Buffer | null> {
 		const entry = this.entries.get(cacheKey);
 		if (!entry) return null;
-		if (Date.now() > entry.expiresAt) {
+		if (!this.dirtyMap.has(cacheKey) && Date.now() > entry.expiresAt) {
 			this.entries.delete(cacheKey);
 			return null;
 		}
@@ -80,7 +80,12 @@ export class MemoryStore implements CacheStore {
 			clearTimeout(this.debounceTimer);
 			this.debounceTimer = null;
 		}
-		await this.doFlush();
+		const failed = await this.doFlush();
+		if (failed.length > 0) {
+			throw new Error(
+				`Failed to flush ${failed.length} dirty cache entries: ${failed.join(", ")}`,
+			);
+		}
 	}
 
 	/** Cancels the debounce timer without flushing. Call in tests to avoid timer leaks. */
@@ -99,16 +104,39 @@ export class MemoryStore implements CacheStore {
 		}, this.opts.syncDebounceMs);
 	}
 
-	private async doFlush(): Promise<void> {
+	private async doFlush(): Promise<string[]> {
 		const entries = [...this.dirtyMap.entries()];
-		this.dirtyMap.clear();
-		await Promise.all(
-			entries.map(async ([cacheKey, { root, key }]) => {
-				const buffer = await this.get(cacheKey);
-				if (buffer !== null) {
-					await this.provider.putObject(root, key, buffer);
+		const failed: string[] = [];
+		await Promise.allSettled(
+			entries.map(async ([cacheKey, meta]) => {
+				try {
+					const buffer = await this.get(cacheKey);
+					if (buffer !== null) {
+						await this.provider.putObject(meta.root, meta.key, buffer);
+					}
+					if (this.dirtyMap.get(cacheKey) === meta) {
+						this.dirtyMap.delete(cacheKey);
+						const entry = this.entries.get(cacheKey);
+						if (entry) {
+							entry.expiresAt = Date.now() + this.opts.ttlMs;
+						}
+					}
+				} catch (err) {
+					failed.push(cacheKey);
+					console.error(
+						JSON.stringify({
+							timestamp: new Date().toISOString(),
+							level: "error",
+							event: "cache_flush_error",
+							store: "memory",
+							cacheKey,
+							key: meta.key,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+					);
 				}
 			}),
 		);
+		return failed;
 	}
 }

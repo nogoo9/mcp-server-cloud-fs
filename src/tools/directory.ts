@@ -4,17 +4,11 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { minimatch } from "minimatch";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ObjectInfo, ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import type { ObjectInfo } from "../providers/interface.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
-type ToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
+type ToolResult = TextToolResult;
 
 export async function handleCreateDirectory(
 	args: { path: string },
@@ -24,16 +18,9 @@ export async function handleCreateDirectory(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const prefix = key.endsWith("/") ? key : `${key}/`;
 		await ctx.vfs.createPrefix(root, prefix);
-		return {
-			content: [
-				{ type: "text", text: `Successfully created directory ${args.path}` },
-			],
-		};
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(`Successfully created directory ${args.path}`);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -51,12 +38,9 @@ export async function handleListDirectory(
 				.filter((o) => !o.key.endsWith("/"))
 				.map((o) => `[FILE] ${o.key}`),
 		];
-		return { content: [{ type: "text", text: lines.join("\n") }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(lines.join("\n"));
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -78,12 +62,9 @@ export async function handleListDirectoryWithSizes(
 			...prefixes.map((p) => `[DIR]  ${p}`),
 			...sorted.map((o) => `[FILE] ${o.key.padEnd(60)} ${o.size} bytes`),
 		];
-		return { content: [{ type: "text", text: lines.join("\n") }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(lines.join("\n"));
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -102,12 +83,9 @@ export async function handleDirectoryTree(
 		);
 		const tree = buildTree(filtered);
 		const text = renderTree(tree, "");
-		return { content: [{ type: "text", text }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(text);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 

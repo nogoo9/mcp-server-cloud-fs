@@ -3,17 +3,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
-type ToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
+type ToolResult = TextToolResult;
 
 export async function handleWriteFile(
 	args: { path: string; content: string },
@@ -23,14 +16,9 @@ export async function handleWriteFile(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const buffer = Buffer.from(args.content, "utf8");
 		await ctx.vfs.put(root, key, buffer);
-		return {
-			content: [{ type: "text", text: `Successfully wrote to ${args.path}` }],
-		};
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(`Successfully wrote to ${args.path}`);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -70,38 +58,27 @@ export async function handleEditFile(
 			}
 		}
 
-		// Apply edits sequentially
+		// Apply edits sequentially (callback avoids interpreting $&/$$/$1 tokens)
 		for (const { oldText, newText } of args.edits) {
 			if (!content.includes(oldText)) {
 				throw new Error(
 					`edit_file: oldText not found in ${args.path}: ${JSON.stringify(oldText.slice(0, 40))}`,
 				);
 			}
-			content = content.replace(oldText, newText);
+			content = content.replace(oldText, () => newText);
 		}
 
 		if (args.dryRun) {
-			return {
-				content: [
-					{ type: "text", text: formatDiff(args.path, args.edits, original) },
-				],
-			};
+			return ok(formatDiff(args.path, args.edits, original));
 		}
 
 		const newBuffer = Buffer.from(content, "utf8");
 		await ctx.vfs.put(root, key, newBuffer);
 		const newStat = await ctx.vfs.stat(root, key);
 		const etagInfo = newStat.etag ? ` (etag: ${newStat.etag})` : "";
-		return {
-			content: [
-				{ type: "text", text: `Successfully edited ${args.path}${etagInfo}` },
-			],
-		};
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(`Successfully edited ${args.path}${etagInfo}`);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 

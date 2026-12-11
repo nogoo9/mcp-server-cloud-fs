@@ -97,6 +97,70 @@ describe("FilesystemStore.flush", () => {
 		);
 		expect(store.isDirty(KEY_A)).toBe(false);
 	});
+
+	it("retains dirty entries past clean TTL until flushed", async () => {
+		const provider = makeProvider();
+		const store = new FilesystemStore(provider, cacheDir, {
+			ttlMs: 15,
+			syncDebounceMs: 100_000,
+		});
+		await store.set(KEY_A, Buffer.from("durable"));
+		store.markDirty(KEY_A, mockRoot, "a.txt");
+		await Bun.sleep(30);
+		expect((await store.get(KEY_A))?.toString()).toBe("durable");
+		await store.flush();
+		expect(provider.putObject).toHaveBeenCalledTimes(1);
+		expect(store.isDirty(KEY_A)).toBe(false);
+	});
+
+	it("retains failed dirty entry, logs structured error, and retries", async () => {
+		let shouldFail = true;
+		const provider = makeProvider();
+		provider.putObject = mock(async () => {
+			if (shouldFail) throw new Error("disk upload failed");
+		});
+		const store = new FilesystemStore(provider, cacheDir, {
+			ttlMs: 60_000,
+			syncDebounceMs: 100_000,
+		});
+		await store.set(KEY_A, Buffer.from("retry-me"));
+		store.markDirty(KEY_A, mockRoot, "a.txt");
+
+		const errSpy = mock((_msg?: unknown) => {});
+		const origErr = console.error;
+		console.error = errSpy;
+		try {
+			await expect(store.flush()).rejects.toThrow("Failed to flush 1");
+		} finally {
+			console.error = origErr;
+		}
+
+		expect(store.isDirty(KEY_A)).toBe(true);
+		expect(errSpy).toHaveBeenCalledTimes(1);
+		const logged = JSON.parse(String(errSpy.mock.calls[0]?.[0])) as Record<
+			string,
+			unknown
+		>;
+		expect(logged.store).toBe("filesystem");
+		expect(logged.event).toBe("cache_flush_error");
+
+		shouldFail = false;
+		await store.flush();
+		expect(store.isDirty(KEY_A)).toBe(false);
+	});
+
+	it("dispose cancels pending debounce timer", async () => {
+		const provider = makeProvider();
+		const store = new FilesystemStore(provider, cacheDir, {
+			ttlMs: 60_000,
+			syncDebounceMs: 30,
+		});
+		await store.set(KEY_A, Buffer.from("v1"));
+		store.markDirty(KEY_A, mockRoot, "a.txt");
+		store.dispose();
+		await Bun.sleep(60);
+		expect(provider.putObject).not.toHaveBeenCalled();
+	});
 });
 
 describe("FilesystemStore.delete", () => {
