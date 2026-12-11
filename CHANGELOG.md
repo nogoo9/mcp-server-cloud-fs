@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.1] — 2026-12-11
+
+### Fixed
+
+- **MCP Registry manifest validation** — Shortened `server.json` `description` to 95 characters (`<= 100` MCP Registry schema limit) so `mcp-publisher` publishes cleanly to the official MCP Registry, and added a permanent `server.json` schema parity assertion in `scripts/docs-parity.test.ts`.
+
 ## [1.0.0] — 2026-12-11
 
 ### Breaking Changes

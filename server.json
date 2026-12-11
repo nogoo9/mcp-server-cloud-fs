@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-16/server.schema.json",
   "name": "io.github.nogoo9/mcp-server-cloud-fs",
-  "description": "Cloud replacement for mcp-server-filesystem — 31 tools for S3, Azure Blob, GCS, SQLite, and in-memory storage",
+  "description": "Cloud replacement for mcp-server-filesystem — 31 tools for S3, Azure, GCS, SQLite & in-memory",
   "repository": {
     "url": "https://github.com/nogoo9/mcp-server-cloud-fs",
     "source": "github"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@nogoo9/mcp-server-cloud-fs",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
