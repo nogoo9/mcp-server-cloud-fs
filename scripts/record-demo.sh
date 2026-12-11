@@ -79,7 +79,7 @@ mkdir -p "$(dirname "$CAST_FILE")"
 
 # Create demo bucket via mc
 echo "Preparing RustFS demo bucket..."
-docker run --rm --network host --entrypoint sh minio/mc:latest \
+docker run --rm --network host --entrypoint sh pgsty/mc:latest \
   -c "mc alias set rustfs http://localhost:9002 rustfsadmin rustfsadmin && mc mb rustfs/demo-bucket --ignore-existing" \
   2>/dev/null || true
 
