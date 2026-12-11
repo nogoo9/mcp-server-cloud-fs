@@ -174,4 +174,28 @@ describe("sanitizeContent", () => {
 		expect(sanitized).toBe("first [$&:$1:REDACTED] then [$&:$1:REDACTED]");
 		expect(customRegex.lastIndex).toBe(5);
 	});
+
+	test("includes 11 default patterns including Private Key and Generic Secret", () => {
+		expect(DEFAULT_DLP_PATTERNS).toHaveLength(11);
+
+		const rsaHeader = ["-----BEGIN ", "RSA ", "PRIVATE KEY-----"].join("");
+		const opensshHeader = ["-----BEGIN ", "OPENSSH ", "PRIVATE KEY-----"].join(
+			"",
+		);
+		const secretLine =
+			"password=super_secret_value_123456 api_key: 'tok_abcdef1234567890'";
+
+		const res1 = sanitizeContent(
+			`${rsaHeader}\n...\n${opensshHeader}`,
+			DEFAULT_DLP_PATTERNS,
+		);
+		expect(res1.redactionCount).toBe(2);
+		expect(res1.sanitized).toBe(
+			"[REDACTED:PRIVATE_KEY]\n...\n[REDACTED:PRIVATE_KEY]",
+		);
+
+		const res2 = sanitizeContent(secretLine, DEFAULT_DLP_PATTERNS);
+		expect(res2.redactionCount).toBe(2);
+		expect(res2.sanitized).toBe("[REDACTED:SECRET] [REDACTED:SECRET]");
+	});
 });

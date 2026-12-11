@@ -1,5 +1,8 @@
 // src/middleware/rate-limit.ts
-// Token bucket rate limiter — in-memory and Redis backends.
+// Token bucket rate limiter — bounded in-memory backend.
+
+/** Default maximum number of active rate-limit buckets held in memory. @category Middleware */
+export const DEFAULT_MAX_BUCKETS = 10_000;
 
 /** Result of a rate limit check. @category Middleware */
 export interface RateLimitResult {
@@ -17,6 +20,8 @@ export interface RateLimiter {
 	consume(key: string): Promise<RateLimitResult>;
 	/** Cleanup expired buckets. */
 	cleanup(): void;
+	/** Stop background cleanup timers and release resources. */
+	destroy?(): void;
 }
 
 interface Bucket {
@@ -25,7 +30,7 @@ interface Bucket {
 }
 
 /**
- * In-memory token bucket rate limiter.
+ * Bounded in-memory token bucket rate limiter with LRU eviction.
  * Suitable for single-process deployments.
  *
  * @category Middleware
@@ -34,15 +39,22 @@ export class InMemoryRateLimiter implements RateLimiter {
 	private readonly _buckets = new Map<string, Bucket>();
 	private readonly _ratePerSecond: number;
 	private readonly _burstCapacity: number;
+	private readonly _maxBuckets: number;
 	private _cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
 	/**
 	 * @param ratePerMinute Sustained rate in requests per minute.
 	 * @param burstCapacity Maximum burst size (tokens).
+	 * @param maxBuckets Maximum buckets to retain before LRU eviction.
 	 */
-	constructor(ratePerMinute: number, burstCapacity: number) {
+	constructor(
+		ratePerMinute: number,
+		burstCapacity: number,
+		maxBuckets: number = DEFAULT_MAX_BUCKETS,
+	) {
 		this._ratePerSecond = ratePerMinute / 60;
 		this._burstCapacity = burstCapacity;
+		this._maxBuckets = Math.max(1, maxBuckets);
 
 		// Periodic cleanup every 60 seconds
 		this._cleanupTimer = setInterval(() => this.cleanup(), 60_000);
@@ -56,7 +68,19 @@ export class InMemoryRateLimiter implements RateLimiter {
 		const now = Date.now() / 1000; // seconds
 		let bucket = this._buckets.get(key);
 
-		if (!bucket) {
+		if (bucket) {
+			// Refresh insertion order for LRU eviction
+			this._buckets.delete(key);
+			this._buckets.set(key, bucket);
+		} else {
+			if (this._buckets.size >= this._maxBuckets) {
+				this.cleanup();
+				while (this._buckets.size >= this._maxBuckets) {
+					const oldest = this._buckets.keys().next().value;
+					if (oldest === undefined) break;
+					this._buckets.delete(oldest);
+				}
+			}
 			bucket = { tokens: this._burstCapacity, lastRefill: now };
 			this._buckets.set(key, bucket);
 		}
@@ -117,7 +141,8 @@ export class InMemoryRateLimiter implements RateLimiter {
 export function createRateLimiter(
 	ratePerMinute: number,
 	burstCapacity: number,
+	maxBuckets: number = DEFAULT_MAX_BUCKETS,
 ): RateLimiter | null {
 	if (ratePerMinute <= 0) return null;
-	return new InMemoryRateLimiter(ratePerMinute, burstCapacity);
+	return new InMemoryRateLimiter(ratePerMinute, burstCapacity, maxBuckets);
 }

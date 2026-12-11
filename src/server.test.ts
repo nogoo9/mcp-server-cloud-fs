@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { Scope } from "./auth/scopes.js";
 import {
 	type AuditEntry,
 	AuditLogger,
@@ -11,7 +12,11 @@ import {
 } from "./middleware/audit.js";
 import { parseUri } from "./path-utils.js";
 import { MemoryProvider } from "./providers/memory.js";
-import { createMcpServer } from "./server.js";
+import {
+	createAppKernel,
+	createMcpServer,
+	createSessionMcpServer,
+} from "./server.js";
 import { makeCache } from "./tools/__test-helpers.js";
 import { VirtualFS } from "./vfs.js";
 
@@ -26,7 +31,7 @@ async function connectTestServer(
 	opts: {
 		enableDlp?: boolean;
 		enableShell?: boolean;
-		grantedScopes?: string[];
+		grantedScopes?: Scope[];
 	} = {},
 ) {
 	const root = parseUri("mem://srv-test");
@@ -188,6 +193,86 @@ describe("createMcpServer middleware & metadata", () => {
 			expect(resAudits[0]?.redactionCount).toBe(2);
 		} finally {
 			await close();
+		}
+	});
+
+	it("shares AppKernel across concurrent sessions with isolated scopes and audit identity", async () => {
+		const root = parseUri("mem://kernel-test");
+		const provider = new MemoryProvider();
+		const vfs = new VirtualFS(provider, makeCache());
+		const sink = new CaptureSink();
+		const auditLogger = new AuditLogger(sink);
+		await provider.putObject(root, "doc.txt", Buffer.from("hello world"));
+
+		const kernel = await createAppKernel({
+			vfs,
+			roots: [root],
+			provider,
+			auditLogger,
+			enableDelete: false,
+		});
+
+		const readServer = await createSessionMcpServer(kernel, {
+			sessionId: "sess-ro",
+			subject: "alice",
+			grantedScopes: ["cloud-fs:read"],
+		});
+		const writeServer = await createSessionMcpServer(kernel, {
+			sessionId: "sess-rw",
+			subject: "bob",
+			grantedScopes: ["cloud-fs:read", "cloud-fs:write"],
+		});
+
+		const [roClientT, roServerT] = InMemoryTransport.createLinkedPair();
+		const [rwClientT, rwServerT] = InMemoryTransport.createLinkedPair();
+		const roClient = new Client({ name: "ro-client", version: "1.0.0" });
+		const rwClient = new Client({ name: "rw-client", version: "1.0.0" });
+		await Promise.all([
+			readServer.connect(roServerT),
+			roClient.connect(roClientT),
+			writeServer.connect(rwServerT),
+			rwClient.connect(rwClientT),
+		]);
+
+		try {
+			const roTools = (await roClient.listTools()).tools.map((t) => t.name);
+			const rwTools = (await rwClient.listTools()).tools.map((t) => t.name);
+
+			expect(roTools).toContain("read_text_file");
+			expect(roTools).not.toContain("write_file");
+			expect(rwTools).toContain("write_file");
+			// enableDelete: false excludes move_file and delete_file
+			expect(rwTools).not.toContain("move_file");
+			expect(rwTools).not.toContain("delete_file");
+
+			await roClient.callTool({
+				name: "read_text_file",
+				arguments: { path: "mem://kernel-test/doc.txt" },
+			});
+			await rwClient.callTool({
+				name: "write_file",
+				arguments: { path: "mem://kernel-test/new.txt", content: "updated" },
+			});
+
+			expect(sink.entries[0]).toMatchObject({
+				event: "tool_invocation",
+				tool: "read_text_file",
+				sessionId: "sess-ro",
+				subject: "alice",
+			});
+			expect(sink.entries[1]).toMatchObject({
+				event: "tool_invocation",
+				tool: "write_file",
+				sessionId: "sess-rw",
+				subject: "bob",
+			});
+		} finally {
+			await Promise.all([
+				roClient.close(),
+				readServer.close(),
+				rwClient.close(),
+				writeServer.close(),
+			]);
 		}
 	});
 });

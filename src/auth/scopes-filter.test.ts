@@ -25,15 +25,22 @@ describe("getToolsForScopes", () => {
 		expect(tools).not.toContain("search_files");
 	});
 
-	test("write scope returns write tools", () => {
+	test("write scope returns write tools without multi-scope move_file", () => {
 		const tools = getToolsForScopes([SCOPES.WRITE]);
 		expect(tools).toContain("write_file");
 		expect(tools).toContain("edit_file");
 		expect(tools).toContain("create_directory");
-		expect(tools).toContain("move_file");
 		expect(tools).toContain("copy_file");
+		expect(tools).not.toContain("move_file");
 		expect(tools).not.toContain("read_file");
 		expect(tools).not.toContain("shell");
+	});
+
+	test("write + delete scopes include move_file", () => {
+		const tools = getToolsForScopes([SCOPES.WRITE, SCOPES.DELETE]);
+		expect(tools).toContain("move_file");
+		expect(tools).toContain("delete_file");
+		expect(tools).toContain("write_file");
 	});
 
 	test("search scope returns search tools", () => {

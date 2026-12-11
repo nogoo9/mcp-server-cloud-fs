@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildVfs, parseNumericFlag, seedDemoContent } from "./bootstrap.js";
 import { parseUri } from "./path-utils.js";
-import { createMcpServer } from "./server.js";
+import { createAppKernel, createSessionMcpServer } from "./server.js";
 import {
 	createTransport,
 	DEFAULT_TRANSPORT_OPTIONS,
@@ -13,8 +14,29 @@ import {
 // nosemgrep: redis-unencrypted-transport — help text documenting the default, not a connection
 const DEFAULT_REDIS_URL = "redis://localhost:6379";
 
-function printUsage(): void {
-	console.error(`Usage: cloud-fs-mcp <s3|azure|gcs|memory|sqlite> <root-uri> [root-uri...] [options]
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+
+export function readPackageVersion(): string {
+	for (const candidate of [
+		resolve(MODULE_DIR, "..", "package.json"),
+		resolve(MODULE_DIR, "package.json"),
+	]) {
+		try {
+			const parsed = JSON.parse(readFileSync(candidate, "utf8")) as {
+				version?: unknown;
+			};
+			if (typeof parsed.version === "string" && parsed.version.length > 0) {
+				return parsed.version;
+			}
+		} catch {
+			// try next candidate
+		}
+	}
+	return "0.0.0";
+}
+
+function getUsageText(): string {
+	return `Usage: cloud-fs-mcp <s3|azure|gcs|memory|sqlite> <root-uri> [root-uri...] [options]
 
 Providers:
   s3      Amazon S3 / S3-compatible (MinIO, RustFS). Root URI: s3://bucket/prefix
@@ -23,21 +45,27 @@ Providers:
   memory  In-memory (ephemeral, for demos). Root URI: mem://bucket-name
   sqlite  SQLite (persistent local). Root URI: sqlite://bucket-name
 
+General:
+  -h, --help                     Show this help message and exit
+  -v, --version                  Print package version and exit
+  --health-check                 Verify root connectivity/credentials and exit
+
 Transport & Network:
   --transport <stdio|http|ws>    Transport protocol (default: stdio)
   --port <number>                Listen port for http/ws (default: 3000)
   --host <address>               Bind address for http/ws (default: 127.0.0.1)
+  --allowed-hosts <hosts>        Extra Host headers permitted on loopback binds (repeatable or comma-separated)
+  --trust-proxy                  Trust X-Forwarded-For / X-Real-IP headers for rate limiting
+  --max-body-bytes <bytes>       Max HTTP JSON body or WS payload size in bytes (default: 10485760)
 
 Authentication (http/ws only):
-  --auth <none|builtin|external> Auth mode (default: none)
-  --auth-issuer <url>            OAuth issuer URL (builtin mode)
-  --auth-jwks-uri <url>          JWKS URI (external mode)
+  --auth <none|external>         Auth mode (default: none)
+  --auth-issuer <url>            Expected OAuth 2.1 issuer URL (required with --auth external)
+  --auth-jwks-uri <url>          JWKS URI for JWT verification (required with --auth external)
   --auth-audience <string>       Expected token audience (external mode)
-  --auth-client-credentials      Enable Client Credentials ext-auth flow
-  --auth-enterprise-idp <url>    Enable Enterprise-Managed Authorization
 
 Production (http/ws only):
-  --cors-origin <origin>         Allowed CORS origin (repeatable)
+  --cors-origin <origin>         Allowed CORS / WS origin (repeatable; empty = localhost-only)
   --rate-limit <req/min>         Rate limit per client (default: 0 = disabled)
   --rate-limit-burst <n>         Burst allowance (default: 10)
   --request-logging              Enable structured JSON request logging
@@ -54,13 +82,13 @@ Storage & Cache:
   --cache-ttl <seconds>          Cache TTL in seconds (default: 60)
   --sync-debounce <ms>           Write debounce window in ms (default: 2000)
   --cache-dir <path>             Required when --cache-store fs
-  --no-cache                     Disable caching (pass-through mode)
+  --no-cache                     Disable caching (stateless pass-through mode)
   --gcs-endpoint <url>           Custom endpoint for GCS
   --sqlite-db <path>             SQLite database file path
   --ca-file <path>               PEM CA bundle for S3-compatible endpoints and Redis TLS
 
 Tools:
-  --enable-delete                Enable the delete_file tool (disabled by default)
+  --enable-delete                Enable destructive tools (delete_file, move_file; disabled by default)
   --enable-shell                 Enable the shell tool (disabled by default)
   --enable-dlp                   Enable DLP content sanitization (redacts PII/secrets from responses)
   --grep-max-objects <n>         Max objects grep_files will scan per call (default: 100)
@@ -69,7 +97,7 @@ Tools:
 Credentials are always sourced from SDK credential chains (env, ~/.aws, ADC, etc.).
 Redis URL via env: REDIS_URL (default: ${DEFAULT_REDIS_URL}, use rediss:// for TLS)
 Custom CA via env: NODE_EXTRA_CA_CERTS=<path> (or use --ca-file <path> for S3-compatible + Redis)
-`);
+`;
 }
 
 export interface CliArgs {
@@ -88,15 +116,17 @@ export interface CliArgs {
 	enableShell: boolean;
 	sqliteDb?: string;
 	seedDemo: boolean;
+	healthCheck: boolean;
 	transport: TransportType;
 	port: number;
 	host: string;
-	auth: "none" | "builtin" | "external";
+	allowedHosts: string[];
+	trustProxy: boolean;
+	maxBodyBytes: number;
+	auth: "none" | "external";
 	authIssuer?: string;
 	authJwksUri?: string;
 	authAudience?: string;
-	authClientCredentials: boolean;
-	authEnterpriseIdp?: string;
 	corsOrigins: string[];
 	rateLimit: number;
 	rateLimitBurst: number;
@@ -143,18 +173,20 @@ export function parseArgs(argv: string[]): CliArgs {
 	let enableShell = false;
 	let sqliteDb: string | undefined;
 	let seedDemo = false;
+	let healthCheck = false;
 	let caFile: string | undefined;
 	let enableDlp = false;
 
 	let transport: TransportType = "stdio";
 	let port = DEFAULT_TRANSPORT_OPTIONS.port;
 	let host = DEFAULT_TRANSPORT_OPTIONS.host;
-	let auth: "none" | "builtin" | "external" = "none";
+	const allowedHosts: string[] = [];
+	let trustProxy = false;
+	let maxBodyBytes = DEFAULT_TRANSPORT_OPTIONS.maxBodyBytes;
+	let auth: "none" | "external" = "none";
 	let authIssuer: string | undefined;
 	let authJwksUri: string | undefined;
 	let authAudience: string | undefined;
-	let authClientCredentials = false;
-	let authEnterpriseIdp: string | undefined;
 	const corsOrigins: string[] = [];
 	let rateLimit = 0;
 	let rateLimitBurst = 10;
@@ -213,6 +245,8 @@ export function parseArgs(argv: string[]): CliArgs {
 			sqliteDb = requireArg(args, ++i, arg);
 		} else if (arg === "--seed-demo") {
 			seedDemo = true;
+		} else if (arg === "--health-check") {
+			healthCheck = true;
 		} else if (arg === "--enable-dlp") {
 			enableDlp = true;
 		} else if (arg === "--transport") {
@@ -231,11 +265,27 @@ export function parseArgs(argv: string[]): CliArgs {
 			});
 		} else if (arg === "--host") {
 			host = requireArg(args, ++i, arg);
+		} else if (arg === "--allowed-hosts") {
+			const raw = requireArg(args, ++i, arg);
+			for (const entry of raw.split(",")) {
+				const trimmed = entry.trim();
+				if (trimmed.length > 0) allowedHosts.push(trimmed);
+			}
+		} else if (arg === "--trust-proxy") {
+			trustProxy = true;
+		} else if (arg === "--max-body-bytes") {
+			maxBodyBytes = parseNumericFlag(arg, args[++i], {
+				min: 1024,
+				max: 104_857_600,
+				integer: true,
+			});
 		} else if (arg === "--auth") {
 			const val = requireArg(args, ++i, arg);
-			if (val !== "none" && val !== "builtin" && val !== "external") {
+			if (val !== "none" && val !== "external") {
 				throw new Error(
-					`Invalid --auth value: ${val}. Must be none, builtin, or external.`,
+					val === "builtin"
+						? "--auth builtin was removed in v1.0.0. Use --auth external with an external OAuth 2.1 IdP (--auth-jwks-uri and --auth-issuer)."
+						: `Invalid --auth value: ${val}. Must be none or external.`,
 				);
 			}
 			auth = val;
@@ -246,9 +296,13 @@ export function parseArgs(argv: string[]): CliArgs {
 		} else if (arg === "--auth-audience") {
 			authAudience = requireArg(args, ++i, arg);
 		} else if (arg === "--auth-client-credentials") {
-			authClientCredentials = true;
+			throw new Error(
+				"--auth-client-credentials was removed in v1.0.0. Issue client-credentials JWTs at your external IdP and validate via --auth external.",
+			);
 		} else if (arg === "--auth-enterprise-idp") {
-			authEnterpriseIdp = requireArg(args, ++i, arg);
+			throw new Error(
+				"--auth-enterprise-idp was removed in v1.0.0. Pass your enterprise IdP's --auth-jwks-uri and --auth-issuer with --auth external.",
+			);
 		} else if (arg === "--cors-origin") {
 			corsOrigins.push(requireArg(args, ++i, arg));
 		} else if (arg === "--rate-limit") {
@@ -308,6 +362,11 @@ export function parseArgs(argv: string[]): CliArgs {
 	if (providerArg === "sqlite" && !sqliteDb) {
 		throw new Error("--sqlite-db is required for the sqlite provider.");
 	}
+	if (auth === "external" && (!authJwksUri || !authIssuer)) {
+		throw new Error(
+			"--auth external requires both --auth-jwks-uri and --auth-issuer.",
+		);
+	}
 
 	return {
 		providerName: providerArg as CliArgs["providerName"],
@@ -325,15 +384,17 @@ export function parseArgs(argv: string[]): CliArgs {
 		enableShell,
 		...(sqliteDb !== undefined && { sqliteDb }),
 		seedDemo,
+		healthCheck,
 		transport,
 		port,
 		host,
+		allowedHosts,
+		trustProxy,
+		maxBodyBytes,
 		auth,
 		...(authIssuer !== undefined && { authIssuer }),
 		...(authJwksUri !== undefined && { authJwksUri }),
 		...(authAudience !== undefined && { authAudience }),
-		authClientCredentials,
-		...(authEnterpriseIdp !== undefined && { authEnterpriseIdp }),
 		corsOrigins,
 		rateLimit,
 		rateLimitBurst,
@@ -347,18 +408,78 @@ export function parseArgs(argv: string[]): CliArgs {
 	};
 }
 
+export function createShutdownHandler(deps: {
+	stopTransport: () => Promise<void>;
+	cleanup: () => Promise<void>;
+	closeAudit?: () => Promise<void> | void;
+	onExit?: (code: number) => void;
+}): (signal: string) => Promise<void> {
+	let shuttingDown = false;
+	const exit = deps.onExit ?? ((code: number) => process.exit(code));
+
+	return async (signal: string): Promise<void> => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		let exitCode = 0;
+
+		if (signal !== "EOF") {
+			console.error(`\nReceived ${signal}, flushing dirty cache entries...`);
+		}
+		try {
+			await deps.stopTransport();
+		} catch (err) {
+			console.error("Transport stop error:", err);
+			exitCode = 1;
+		}
+		try {
+			await deps.cleanup();
+		} catch (err) {
+			console.error("Cache/VFS flush failed during shutdown:", err);
+			exitCode = 1;
+		}
+		try {
+			await deps.closeAudit?.();
+		} catch (err) {
+			console.error("Audit sink close error:", err);
+		}
+		exit(exitCode);
+	};
+}
+
 async function main(): Promise<void> {
+	const rawArgs = process.argv.slice(2);
+	if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+		console.log(getUsageText());
+		process.exit(0);
+	}
+	if (rawArgs.includes("--version") || rawArgs.includes("-v")) {
+		console.log(readPackageVersion());
+		process.exit(0);
+	}
+
 	let args: CliArgs;
 	try {
 		args = parseArgs(process.argv);
 	} catch (err) {
 		console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
-		printUsage();
+		console.error(getUsageText());
 		process.exit(1);
 	}
 
 	const roots = args.rootUris.map(parseUri);
 	const { vfs, provider, cleanup } = await buildVfs(args, roots);
+
+	if (args.healthCheck) {
+		const { checkHealth, formatHealthReport } = await import("./health.js");
+		let allHealthy = true;
+		for (const root of roots) {
+			const report = await checkHealth(provider, root, { testWrite: false });
+			process.stdout.write(`${formatHealthReport(report)}\n`);
+			if (!report.readable) allHealthy = false;
+		}
+		await cleanup();
+		process.exit(allHealthy ? 0 : 1);
+	}
 
 	if (args.seedDemo) {
 		await seedDemoContent(vfs, roots);
@@ -391,7 +512,20 @@ async function main(): Promise<void> {
 		}
 	}
 
-	const server = await createMcpServer({
+	if (
+		args.transport !== "stdio" &&
+		args.host !== "127.0.0.1" &&
+		args.host !== "localhost" &&
+		args.host !== "::1" &&
+		args.corsOrigins.length === 0
+	) {
+		console.error(
+			`Warning: Binding ${args.transport} transport to non-loopback address '${args.host}' without --cors-origin. ` +
+				"Browser requests from non-localhost origins will be rejected (403).",
+		);
+	}
+
+	const kernel = await createAppKernel({
 		vfs,
 		roots,
 		provider,
@@ -403,15 +537,17 @@ async function main(): Promise<void> {
 	});
 
 	const managed = await createTransport(args.transport, {
+		...DEFAULT_TRANSPORT_OPTIONS,
 		port: args.port,
 		host: args.host,
+		allowedHosts: args.allowedHosts,
+		trustProxy: args.trustProxy,
+		maxBodyBytes: args.maxBodyBytes,
 		corsOrigins: args.corsOrigins,
 		auth: args.auth,
 		authIssuer: args.authIssuer,
 		authJwksUri: args.authJwksUri,
 		authAudience: args.authAudience,
-		authClientCredentials: args.authClientCredentials,
-		authEnterpriseIdp: args.authEnterpriseIdp,
 		rateLimit: args.rateLimit,
 		rateLimitBurst: args.rateLimitBurst,
 		requestLogging: args.requestLogging,
@@ -419,26 +555,11 @@ async function main(): Promise<void> {
 		securityHeadersOptions: args.securityHeadersOptions,
 	});
 
-	let shuttingDown = false;
-	const flushAndExit = async (signal: string): Promise<void> => {
-		if (shuttingDown) return;
-		shuttingDown = true;
-		if (signal !== "EOF") {
-			console.error(`\nReceived ${signal}, flushing dirty cache entries...`);
-		}
-		try {
-			await managed.stop();
-		} catch (err) {
-			console.error("Transport stop error:", err);
-		}
-		await cleanup();
-		try {
-			await auditLogger?.close();
-		} catch (err) {
-			console.error("Audit sink close error:", err);
-		}
-		process.exit(0);
-	};
+	const flushAndExit = createShutdownHandler({
+		stopTransport: () => managed.stop(),
+		cleanup,
+		closeAudit: () => auditLogger?.close(),
+	});
 
 	process.on("SIGTERM", () => {
 		void flushAndExit("SIGTERM");
@@ -452,7 +573,9 @@ async function main(): Promise<void> {
 		};
 	}
 
-	await managed.start(server);
+	await managed.start((sessionAuth) =>
+		createSessionMcpServer(kernel, sessionAuth),
+	);
 
 	console.error(
 		`cloud-fs-mcp started — transport: ${args.transport}, provider: ${args.providerName}, roots: ${args.rootUris.join(", ")}`,

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Cloud replacement for <code>mcp-server-filesystem</code> — 30 tools for S3, Azure Blob, and GCS.<br/>
+  Cloud replacement for <code>mcp-server-filesystem</code> — 31 tools for S3, Azure Blob, and GCS.<br/>
   Deploy locally via STDIO or remotely over HTTP/WebSocket with OAuth 2.1 auth.<br/>
   Also available as an npm library and interactive TUI.
 </p>
@@ -71,6 +71,13 @@ It also includes **5 extended tools** inspired by [claude-code's filesystem tool
 
 A **Virtual Filesystem (VFS) layer** provides FUSE-like cache coherence with ETag-based concurrency control, a **shell tool** lets you run POSIX-like commands (`ls`, `grep`, `jq`, `cat | wc`, etc.) against cloud storage, and the package is available as a **programmatic npm library**.
 
+### v1.0.0 Highlights
+
+- **OAuth 2.1 Resource Server (`--auth external`)**: Per-session `AppKernel` + `McpServer` isolation, RFC 9728 metadata endpoints, `scope`/`scp`/`permissions` claim extraction, `Mcp-Session-Id` session binding, and WebSocket `Sec-WebSocket-Protocol` bearer auth + per-message expiry (`4401`)
+- **Transport preflight hardening**: Loopback DNS rebinding `Host` validation (`--allowed-hosts`), strict default-deny CORS & WebSocket `Origin`, bounded LRU `InMemoryRateLimiter` (`--trust-proxy`), and configurable `--max-body-bytes`
+- **Stateless `--no-cache` VFS & debounced metadata**: Zero overlay state under `--no-cache`, `250 ms` metadata debounce, and 5-minute TTL tombstone pruning
+- **Least-privilege scopes & CLI ergonomics**: `move_file` gated on `--enable-delete` + dual scopes (`write` + `delete`), `get_presigned_url(put)` `write` check, per-command `shell` scopes, `patch_file` `dryRun`, `write_file`/`get_file_info` ETags, and `--help` / `--version` / `--health-check`
+
 ### v0.7.0 Highlights
 
 - **Dynamic tool surface reduction**: scope-aware tool filtering — clients only see tools they're authorized to use
@@ -113,10 +120,10 @@ npx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket
 ### Remote (HTTP)
 
 ```bash
-# Bun (zero Express dependency)
+# Bun
 bunx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket --transport http --port 3000
 
-# Node.js (requires express peer dep)
+# Node.js (native node:http — zero Express dependency)
 npx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket --transport http --port 3000
 ```
 
@@ -184,32 +191,33 @@ Implements the [MCP Streamable HTTP specification](https://modelcontextprotocol.
 
 **Dual runtime support:**
 
-- **Bun**: Uses `WebStandardStreamableHTTPServerTransport` with `Bun.serve()` directly — zero Express dependency, maximum performance.
-- **Node.js**: Falls back to `StreamableHTTPServerTransport` with Express. Requires `express` as an optional peer dependency (`npm install express`).
+- **Bun**: Uses `WebStandardStreamableHTTPServerTransport` with `Bun.serve()` directly — zero Express dependency.
+- **Node.js**: Uses `StreamableHTTPServerTransport` directly on Node's built-in `node:http` with a bounded JSON body parser (`--max-body-bytes`, default `10 MB`) — zero Express dependency.
 
 Runtime is auto-detected at startup.
 
 **Session management:**
 
-Sessions use **UUID v7** (RFC 9562) — time-ordered and K-sortable, making them ideal for logging, debugging, and database indexing. Sessions are tracked via the `Mcp-Session-Id` header.
-
-**Resumability:**
-
-When an EventStore is configured, clients can reconnect and resume receiving messages from where they left off via the `Last-Event-ID` SSE header.
+Sessions use **UUID v7** (RFC 9562) — time-ordered and K-sortable, making them ideal for logging, debugging, and database indexing. Sessions are tracked via the `Mcp-Session-Id` header and bound to the authenticated OAuth identity when `--auth external` is enabled.
 
 ```bash
 # Basic HTTP server
 cloud-fs-mcp s3 s3://my-bucket --transport http --port 3000
 
-# With authentication
-cloud-fs-mcp s3 s3://my-bucket --transport http --port 3000 --auth builtin --auth-issuer https://my-server.example.com
+# With external OAuth 2.1 Resource Server auth
+cloud-fs-mcp s3 s3://my-bucket --transport http --port 3000 \
+  --auth external \
+  --auth-issuer https://login.example.com/ \
+  --auth-jwks-uri https://login.example.com/.well-known/jwks.json
 
 # Production deployment
 cloud-fs-mcp s3 s3://my-bucket \
   --transport http --port 3000 --host 0.0.0.0 \
-  --auth external --auth-jwks-uri https://login.example.com/.well-known/jwks.json \
+  --auth external \
+  --auth-issuer https://login.example.com/ \
+  --auth-jwks-uri https://login.example.com/.well-known/jwks.json \
   --cors-origin https://app.example.com \
-  --rate-limit 60 --rate-limit-burst 10 \
+  --rate-limit 60 --rate-limit-burst 10 --trust-proxy \
   --security-headers \
   --request-logging
 ```
@@ -220,7 +228,7 @@ Bun-native WebSocket transport using `Bun.serve()` with WebSocket upgrade handli
 
 - JSON-RPC message framing over WebSocket
 - UUID v7 session assigned on upgrade
-- WS ping/pong heartbeat for connection liveness
+- WebSocket `Sec-WebSocket-Protocol: mcp, bearer.<token>` or `Authorization` bearer auth + per-message expiry enforcement (`4401`)
 
 ```bash
 cloud-fs-mcp s3 s3://my-bucket --transport ws --port 3000
@@ -237,95 +245,43 @@ Authentication is **disabled by default** and only applies to HTTP/WS transports
 | Mode | Flag | Description |
 |---|---|---|
 | `none` | `--auth none` (default) | No authentication. Suitable for local/trusted networks. |
-| `builtin` | `--auth builtin` | Self-hosted OAuth 2.1 Authorization Server. The MCP server acts as both AS and RS. |
-| `external` | `--auth external` | Validate bearer tokens against an external IdP (Okta, Auth0, Keycloak, Azure AD). |
-
-### Built-in OAuth server (`--auth builtin`)
-
-The server runs a full OAuth 2.1 Authorization Server using the MCP SDK's `mcpAuthRouter()`:
-
-- **Authorization Code + PKCE** (mandatory) — interactive user consent flow
-- **Dynamic Client Registration** — MCP clients auto-register on first connect
-- **Refresh token rotation** — single-use refresh tokens prevent replay
-- **Metadata discovery** — `/.well-known/oauth-authorization-server` (RFC 8414) and `/.well-known/oauth-protected-resource` (RFC 9728)
-
-```bash
-cloud-fs-mcp s3 s3://my-bucket \
-  --transport http --port 3000 \
-  --auth builtin --auth-issuer https://my-server.example.com
-```
+| `external` | `--auth external` | OAuth 2.1 Resource Server — validates bearer JWTs against your IdP's JWKS endpoint (Okta, Auth0, Keycloak, Entra ID). |
 
 ### External IdP (`--auth external`)
 
-The server only validates bearer tokens — it does not issue tokens. Use this when you have an existing identity provider.
+The server acts as an OAuth 2.1 Resource Server — delegating user login, PKCE, and token issuance to your external Identity Provider:
 
-- **JWKS validation** — fetches and caches signing keys from your IdP
-- **JWT verification** — checks signature, issuer, audience, expiry
-- **Token introspection** — fallback for opaque tokens
+- **JWKS validation** — fetches and caches signing keys from `--auth-jwks-uri` via `jose`
+- **Issuer & audience verification** — requires `--auth-issuer` (and optional `--auth-audience`)
+- **RFC 9728 Metadata** — serves `/.well-known/oauth-protected-resource` and returns `401` + `WWW-Authenticate` on unauthorized requests
+- **Multi-IdP claim normalization** — reads `scope`, `scp` (string or array), and `permissions` claims
 
 ```bash
 cloud-fs-mcp s3 s3://my-bucket \
-  --transport http --port 3000 \
+  --transport http --port 3000 --host 0.0.0.0 \
   --auth external \
+  --auth-issuer https://login.example.com/ \
   --auth-jwks-uri https://login.example.com/.well-known/jwks.json \
-  --auth-audience https://cloud-fs.example.com
-```
-
-### ext-auth: Client Credentials (M2M)
-
-Implements the [MCP Client Credentials extension](https://github.com/modelcontextprotocol/ext-auth/blob/main/specification/draft/oauth-client-credentials.mdx) for machine-to-machine authentication without user interaction. Designed for CI/CD pipelines, background services, and automated workflows.
-
-- **JWT assertion auth** (`private_key_jwt` per RFC 7523) — recommended
-- **Client secret auth** (`client_secret_basic`) — simpler but less secure
-- No user interaction required — tokens granted based on pre-registered client credentials
-
-```bash
-cloud-fs-mcp s3 s3://my-bucket \
-  --transport http --port 3000 \
-  --auth builtin --auth-issuer https://my-server.example.com \
-  --auth-client-credentials
-```
-
-### ext-auth: Enterprise-Managed Authorization (SSO)
-
-Implements the [MCP Enterprise-Managed Authorization extension](https://github.com/modelcontextprotocol/ext-auth/blob/main/specification/draft/enterprise-managed-authorization.mdx) for seamless SSO via your organization's Identity Provider.
-
-**How it works:**
-
-1. User logs in to the MCP Client via the enterprise IdP (OpenID Connect or SAML)
-2. Client exchanges the ID Token for an Identity Assertion JWT Authorization Grant (ID-JAG) via Token Exchange (RFC 8693)
-3. Client presents the ID-JAG to this server's Authorization Server (RFC 7523)
-4. Server validates the ID-JAG and issues an access token
-
-**Benefits:**
-
-- Zero manual authorization per MCP Server — SSO handles everything
-- Enterprise admins control which users/groups can access which MCP servers
-- Granular scope enforcement via IdP policies
-
-```bash
-cloud-fs-mcp s3 s3://my-bucket \
-  --transport http --port 3000 \
-  --auth builtin --auth-issuer https://my-server.example.com \
-  --auth-enterprise-idp https://acme.okta.com
+  --auth-audience https://cloud-fs.example.com \
+  --cors-origin https://app.example.com
 ```
 
 ### OAuth Scopes
 
-When auth is enabled, tool access is controlled by granular scopes:
+When auth is enabled, each session receives an isolated `McpServer` filtered to its granted scopes, and runtime handlers enforce least-privilege checks:
 
-| Scope | Tools |
+| Scope | Tools & Capabilities |
 |---|---|
-| `cloud-fs:read` | `read_file`, `read_text_file`, `read_media_file`, `read_multiple_files`, `read_file_range`, `read_file_chunk`, `get_presigned_url`, `get_object_metadata`, `list_versions`, `get_file_schema`, `summarize_file` |
-| `cloud-fs:write` | `write_file`, `edit_file`, `create_directory`, `set_object_tags`, `restore_version`, `patch_file` |
-| `cloud-fs:delete` | `delete_file` |
-| `cloud-fs:search` | `search_files`, `grep_file`, `grep_files`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_by_tag` |
-| `cloud-fs:shell` | `shell` |
-| `cloud-fs:admin` | All tools + `get_file_info`, `list_allowed_directories` |
+| `cloud-fs:read` | `read_file`, `read_text_file`, `read_media_file`, `read_multiple_files`, `read_file_range`, `read_file_chunk`, `get_file_info`, `list_allowed_directories`, `get_presigned_url` (`get`), `get_object_metadata`, `list_versions`, `get_file_schema`, `summarize_file`, `resources/read` (objects) |
+| `cloud-fs:write` | `write_file`, `edit_file`, `create_directory`, `copy_file`, `set_object_tags`, `restore_version`, `patch_file`, `get_presigned_url` (`put` runtime check) |
+| `cloud-fs:delete` | `delete_file` (`--enable-delete`), and required alongside `cloud-fs:write` for `move_file` (`--enable-delete`) |
+| `cloud-fs:search` | `search_files`, `grep_file`, `grep_files`, `list_directory`, `list_directory_with_sizes`, `directory_tree`, `search_by_tag`, `resources/read` (directories & roots) |
+| `cloud-fs:shell` | `shell`, `shell_app` (`--enable-shell`); commands also enforce per-command & redirection scopes (`<`, `>`, `>>`) |
+| `cloud-fs:admin` | Full access to all tools, resources, and shell commands |
 
 When `grantedScopes` is set (via OAuth tokens), tools outside the granted scopes are **not registered** — they don't appear in `tools/list` at all, reducing LLM prompt token waste and preventing tool hallucination.
 
-Tokens with insufficient scopes receive a clear error response indicating which scope is required.
+Tokens with insufficient scopes receive a clear `"Insufficient scope: ..."` error response.
 
 ---
 
@@ -346,23 +302,22 @@ Configure your orchestrator's liveness and readiness probes to use these endpoin
 
 Token bucket rate limiting protects against abuse. **Disabled by default.**
 
-- **In-memory** — per-IP/per-client counters for single-process deployments
-- **Redis** — distributed rate limiting for multi-instance deployments (uses existing optional `ioredis` peer dep)
-- Returns `429 Too Many Requests` with `Retry-After` header when limits are exceeded
+- **Bounded In-Memory (`InMemoryRateLimiter`)** — token bucket per JWT `subject` (when authenticated) or client IP, capped at `10,000` buckets with LRU eviction; pass `--trust-proxy` behind a reverse proxy
+- Returns `429 Too Many Requests` with `Retry-After` header on HTTP, or JSON-RPC `-32029` (closing `1008` after `10` throttled messages) on WebSocket
 
 ```bash
 # 60 requests/minute with burst of 10
 cloud-fs-mcp s3 s3://my-bucket --transport http \
-  --rate-limit 60 --rate-limit-burst 10
+  --rate-limit 60 --rate-limit-burst 10 --trust-proxy
 ```
 
 ### CORS
 
-Cross-Origin Resource Sharing for browser-based MCP clients:
+Cross-Origin Resource Sharing & WebSocket upgrade origin checks:
 
-- Strict origin allowlist — no wildcards in production
+- **Default-deny outside localhost** — when `--cors-origin` is omitted, browser origins outside localhost (`localhost`, `127.0.0.1`, `[::1]`) are rejected with `403`
+- Strict origin allowlist — configure repeatable `--cors-origin <origin>` flags for production
 - Exposes `Mcp-Session-Id` and `Mcp-Protocol-Version` headers
-- Localhost auto-allows `*` when `--host 127.0.0.1` (dev convenience)
 
 ```bash
 cloud-fs-mcp s3 s3://my-bucket --transport http \
@@ -382,11 +337,11 @@ Enable with `--request-logging`.
 
 ### DNS Rebinding Protection
 
-Automatically applied when binding to localhost addresses. Validates the `Host` header against allowed hostnames to prevent DNS rebinding attacks.
+Automatically applied when binding to localhost addresses (`127.0.0.1`, `localhost`, `::1`). Validates the `Host` header against localhost or `--allowed-hosts` (`403` on mismatch).
 
 ### Security Headers
 
-Opt-in HTTP response hardening via [nosecone](https://github.com/arcjet/arcjet-js/tree/main/nosecone) — a framework-agnostic security headers library. Works with both Bun-native and Node/Express transports.
+Opt-in HTTP response hardening via [nosecone](https://github.com/arcjet/arcjet-js/tree/main/nosecone) — a framework-agnostic security headers library. Works with both Bun-native and Node.js `node:http` transports.
 
 When enabled, every HTTP response includes standard security headers:
 
@@ -434,6 +389,14 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 
 ### Options
 
+#### General
+
+| Flag | Default | Description |
+|---|---|---|
+| `-h`, `--help` | — | Show help message and exit (`0`) |
+| `-v`, `--version` | — | Print package version and exit (`0`) |
+| `--health-check` | `false` | Verify root connectivity/credentials and exit (`0` / `1`) |
+
 #### Transport & Network
 
 | Flag | Default | Description |
@@ -441,17 +404,18 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 | `--transport <stdio\|http\|ws>` | `stdio` | Transport protocol |
 | `--port <number>` | `3000` | Listen port (http/ws only) |
 | `--host <address>` | `127.0.0.1` | Bind address (http/ws only) |
+| `--allowed-hosts <hosts>` | — | Extra `Host` headers allowed on loopback binds (repeatable or comma-separated) |
+| `--trust-proxy` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers for rate limiting |
+| `--max-body-bytes <bytes>` | `10485760` | Max HTTP JSON body or WS payload size in bytes (`1024..104857600`) |
 
 #### Authentication
 
 | Flag | Default | Description |
 |---|---|---|
-| `--auth <none\|builtin\|external>` | `none` | Auth mode (http/ws only) |
-| `--auth-issuer <url>` | — | OAuth issuer URL (builtin mode) |
-| `--auth-jwks-uri <url>` | — | JWKS URI (external mode) |
+| `--auth <none\|external>` | `none` | Auth mode (http/ws only) |
+| `--auth-issuer <url>` | — | Expected OAuth 2.1 issuer URL (required with `--auth external`) |
+| `--auth-jwks-uri <url>` | — | JWKS URI for external JWT verification (required with `--auth external`) |
 | `--auth-audience <string>` | — | Expected token audience (external mode) |
-| `--auth-client-credentials` | `false` | Enable Client Credentials ext-auth flow |
-| `--auth-enterprise-idp <url>` | — | Enable Enterprise-Managed Authorization |
 
 #### Production
 
@@ -486,10 +450,10 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--enable-delete` | `false` | Enable the `delete_file` tool |
+| `--enable-delete` | `false` | Enable destructive tools (`delete_file` and `move_file`) |
 | `--enable-shell` | `false` | Enable the `shell` tool |
-| `--enable-dlp` | `false` | Enable DLP content sanitization (redacts PII/secrets from responses) |
-| `--grep-max-objects <n>` | `1000` | Max objects `grep_files` scans per call |
+| `--enable-dlp` | `false` | Enable DLP content sanitization (redacts PII/secrets from responses and audit logs) |
+| `--grep-max-objects <n>` | `100` | Max objects `grep_files` scans per call |
 | `--seed-demo` | `false` | Seed VFS with sample files for demo |
 
 Credentials are always sourced from SDK credential chains — never CLI flags.
@@ -665,7 +629,7 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `move_file` | `source`, `destination` | Move file. Server-side copy + delete for same-bucket. |
+| `move_file` | `source`, `destination` | Move file. Server-side copy + delete for same-bucket. **Requires `--enable-delete`.** |
 | `copy_file` ✨ | `source`, `destination` | Copy file. Server-side for same-bucket. |
 | `delete_file` ✨ | `path` | Delete file. **Requires `--enable-delete`.** |
 
@@ -864,11 +828,14 @@ const server = createMcpServer({ vfs, roots });
 
 | Export | Description |
 |---|---|
-| `createMcpServer(ctx)` | Create a configured MCP server instance |
+| `createAppKernel(ctx)`, `createSessionMcpServer(kernel, sessionAuth)` | Immutable shared startup kernel & per-session `McpServer` factory |
+| `createMcpServer(ctx)` | Create a single-session MCP server instance |
 | `executeShell(command, ctx)` | Run POSIX-like commands against the VFS |
-| `VirtualFS` | FUSE-inspired write-back overlay |
+| `VirtualFS` | FUSE-inspired write-back overlay (or stateless pass-through) |
 | `MemoryStore`, `FilesystemStore`, `createRedisStore`, `PassThroughCache` | Cache backends |
 | `S3Provider`, `AzureProvider`, `GcsProvider`, `MemoryProvider`, `SqliteProvider`, `MultiProvider` | Storage providers |
+| `ExternalTokenVerifier`, `buildAuthContext`, `createPreflightMiddleware` | OAuth 2.1 JWT verification & transport preflight middleware |
+| `sanitizeContent`, `DEFAULT_DLP_PATTERNS`, `getRequiredScopes`, `extractGrantedScopes` | DLP sanitization & OAuth scope utilities |
 | `CloudError`, `CloudErrorCode` | Structured cloud-aware error handling |
 | `checkHealth`, `formatHealthReport` | Connection health-check utilities |
 | `AuditLogger`, `StderrAuditSink`, `FileAuditSink` | Tool invocation audit logging |

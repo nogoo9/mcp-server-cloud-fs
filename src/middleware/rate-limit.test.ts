@@ -72,6 +72,24 @@ describe("InMemoryRateLimiter", () => {
 		limiter.cleanup();
 		limiter.destroy();
 	});
+
+	test("evicts least-recently-used bucket when maxBuckets is reached", async () => {
+		const limiter = new InMemoryRateLimiter(60, 2, 2);
+		// Exhaust a and b
+		await limiter.consume("client-a");
+		await limiter.consume("client-a");
+		await limiter.consume("client-b");
+		// Touch client-a so client-b becomes least recently used
+		expect((await limiter.consume("client-a")).allowed).toBe(false);
+		// Insert client-c -> evicts client-b, preserves client-a
+		expect((await limiter.consume("client-c")).allowed).toBe(true);
+		expect((await limiter.consume("client-a")).allowed).toBe(false);
+		// client-b was evicted so it gets a fresh bucket
+		const freshB = await limiter.consume("client-b");
+		expect(freshB.allowed).toBe(true);
+		expect(freshB.remaining).toBe(1);
+		limiter.destroy();
+	});
 });
 
 describe("createRateLimiter", () => {

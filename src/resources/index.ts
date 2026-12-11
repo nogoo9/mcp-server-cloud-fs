@@ -3,8 +3,22 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { SCOPES, type Scope } from "../auth/scopes.js";
 import { resolveToolPath } from "../path-utils.js";
 import type { ServerContext } from "../server.js";
+
+function assertResourceScope(
+	grantedScopes: readonly string[] | undefined,
+	required: Scope,
+): void {
+	if (grantedScopes === undefined) return;
+	if (
+		!grantedScopes.includes(SCOPES.ADMIN) &&
+		!grantedScopes.includes(required)
+	) {
+		throw new Error(`Insufficient scope: ${required} required`);
+	}
+}
 
 export function normalizeResourceCloudPath(raw: string): string {
 	const restored = raw.replace(/^([a-z][a-z0-9]*)\/\//, "$1://");
@@ -33,6 +47,7 @@ export function registerResources(server: McpServer, ctx: ServerContext): void {
 				mimeType: "application/json",
 			},
 			async () => {
+				assertResourceScope(ctx.grantedScopes, SCOPES.SEARCH);
 				const listPrefix = root.prefix ? `${root.prefix}/` : "";
 				const listing = await ctx.vfs.list(root, listPrefix, "/");
 				const text = JSON.stringify(
@@ -82,6 +97,11 @@ export function registerResources(server: McpServer, ctx: ServerContext): void {
 			const { root, key } = resolveToolPath(ctx.roots, cloudPath);
 			const isDirectory = hadTrailingSlash || cloudPath === root.uri;
 			const resourceUri = `cloud-fs://${cloudPath}`;
+
+			assertResourceScope(
+				ctx.grantedScopes,
+				isDirectory ? SCOPES.SEARCH : SCOPES.READ,
+			);
 
 			if (isDirectory) {
 				const listPrefix = key ? `${key}/` : "";

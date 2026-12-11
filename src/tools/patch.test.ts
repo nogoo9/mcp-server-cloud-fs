@@ -1,5 +1,5 @@
 // src/tools/patch.test.ts
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { makeProvider, makeVfs } from "./__test-helpers.js";
 import {
 	applyLineReplace,
@@ -328,5 +328,76 @@ describe("handlePatchFile", () => {
 		);
 
 		expect(result.content[0].text).toContain("etag:");
+	});
+
+	test("dryRun previews unified diff and line_replace without writing", async () => {
+		const provider = makeProvider();
+		const vfs = makeVfs(provider);
+		await vfs.put(root, "file.txt", Buffer.from("line1\nline2\nline3"));
+
+		const unifiedRes = await handlePatchFile(
+			{
+				path: "mem://test/file.txt",
+				patch: `@@ -1,3 +1,3 @@
+ line1
+-line2
++LINE2
+ line3`,
+				dryRun: true,
+			},
+			{ vfs, roots: [root] },
+		);
+		expect(unifiedRes.isError).toBeUndefined();
+		expect(unifiedRes.content[0].text).toContain(
+			"[DRY RUN] Would patch mem://test/file.txt (+1/-1 lines; no changes written).",
+		);
+		expect((await vfs.get(root, "file.txt")).toString("utf8")).toBe(
+			"line1\nline2\nline3",
+		);
+
+		const lineReplaceRes = await handlePatchFile(
+			{
+				path: "mem://test/file.txt",
+				patch: "2:2\nNEW_A\nNEW_B",
+				format: "line_replace",
+				dryRun: true,
+			},
+			{ vfs, roots: [root] },
+		);
+		expect(lineReplaceRes.isError).toBeUndefined();
+		expect(lineReplaceRes.content[0].text).toContain(
+			"[DRY RUN] Would patch mem://test/file.txt (+2/-1 lines; no changes written).",
+		);
+		expect((await vfs.get(root, "file.txt")).toString("utf8")).toBe(
+			"line1\nline2\nline3",
+		);
+	});
+
+	test("fails closed when expected_etag is passed but no ETag is available", async () => {
+		const { PassThroughCache } = await import("../cache/passthrough.js");
+		const provider = makeProvider({
+			getObject: mock(async () => Buffer.from("hello\nworld")),
+			headObject: mock(async (_r, key) => ({
+				key,
+				size: 11,
+				lastModified: new Date(),
+			})),
+		});
+		const vfs = makeVfs(provider, new PassThroughCache());
+		const res = await handlePatchFile(
+			{
+				path: "mem://test/file.txt",
+				patch: `@@ -1,2 +1,2 @@
+ hello
+-world
++WORLD`,
+				expected_etag: "some-etag",
+			},
+			{ vfs, roots: [root] },
+		);
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain(
+			"expected_etag requires an object ETag, but none is available",
+		);
 	});
 });

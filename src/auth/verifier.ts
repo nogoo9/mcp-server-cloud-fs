@@ -1,8 +1,9 @@
 // src/auth/verifier.ts
-// Token verification for external IdP mode and enterprise-managed authorization.
-// Uses the `jose` library for JWT/JWKS verification.
+// External OAuth 2.1 / OIDC token verification using `jose` remote JWKS.
 
+import { createHash } from "node:crypto";
 import * as jose from "jose";
+import { extractGrantedScopes, type Scope } from "./scopes.js";
 
 /** Decoded JWT claim payload. @category Auth */
 export interface TokenClaims {
@@ -18,12 +19,30 @@ export interface TokenClaims {
 	aud?: string | string[];
 	/** Granted scopes (space-separated string). */
 	scope?: string;
+	/** Scopes claim used by Entra ID / Okta (string or array). */
+	scp?: string | string[];
+	/** Permissions claim used by Auth0 RBAC. */
+	permissions?: string[];
 	/** Email claim (common in OIDC). */
 	email?: string;
 	/** Client ID (for client credentials). */
 	client_id?: string;
 	/** All other claims. */
 	[key: string]: unknown;
+}
+
+/** Normalized per-request authentication context extracted from a verified JWT. @category Auth */
+export interface AuthContext {
+	/** Token principal (`claims.sub` or `claims.client_id`). */
+	subject: string;
+	/** Optional client identifier (`claims.client_id`). */
+	clientId?: string;
+	/** Validated, deduplicated cloud-fs scopes granted to the token. */
+	grantedScopes: Scope[];
+	/** Deterministic SHA-256 hex digest of sorted granted scopes for session binding. */
+	scopeHash: string;
+	/** Token expiration timestamp in seconds since epoch. */
+	exp?: number;
 }
 
 /** Configuration for {@link ExternalTokenVerifier}. @category Auth */
@@ -37,9 +56,44 @@ export interface VerifierOptions {
 }
 
 /**
- * External token verifier.
- * Validates bearer JWTs against a remote JWKS endpoint.
- * Caches keys via jose's built-in JWKS cache.
+ * Derive a normalized {@link AuthContext} from decoded JWT claims.
+ * Throws if neither `sub` nor `client_id` is a non-empty string.
+ *
+ * @category Auth
+ */
+export function buildAuthContext(claims: TokenClaims): AuthContext {
+	const rawSub =
+		typeof claims.sub === "string" && claims.sub.trim().length > 0
+			? claims.sub.trim()
+			: undefined;
+	const rawClientId =
+		typeof claims.client_id === "string" && claims.client_id.trim().length > 0
+			? claims.client_id.trim()
+			: undefined;
+
+	const subject = rawSub ?? rawClientId;
+	if (!subject) {
+		throw new Error("Token missing subject claim");
+	}
+
+	const grantedScopes = extractGrantedScopes(claims);
+	const scopeHash = createHash("sha256")
+		.update([...new Set(grantedScopes)].sort().join(" "))
+		.digest("hex");
+
+	return {
+		subject,
+		...(rawClientId !== undefined && { clientId: rawClientId }),
+		grantedScopes,
+		scopeHash,
+		...(typeof claims.exp === "number" && { exp: claims.exp }),
+	};
+}
+
+/**
+ * External OAuth 2.1 Resource Server token verifier.
+ * Validates bearer JWTs against a remote JWKS endpoint using jose's built-in JWKS cache
+ * and extracts normalized {@link AuthContext} metadata across standard IdP claim formats.
  *
  * @category Auth
  */
@@ -67,49 +121,14 @@ export class ExternalTokenVerifier {
 		});
 		return payload as TokenClaims;
 	}
-}
-
-/** Configuration for {@link EnterpriseAuthVerifier}. @category Auth */
-export interface EnterpriseAuthOptions {
-	/** JWKS URI for the enterprise IdP. */
-	jwksUri: string;
-	/** Expected issuer for the ID-JAG (Identity Assertion JWT Authorization Grant). */
-	issuer?: string | undefined;
-	/** Expected audience for the ID-JAG. */
-	audience?: string | undefined;
-}
-
-/**
- * Enterprise-Managed Authorization verifier.
- * Validates Identity Assertion JWT Authorization Grants (ID-JAGs) from
- * enterprise Identity Providers per the ext-auth specification.
- *
- * The flow:
- * 1. User authenticates with enterprise IdP (OIDC/SAML)
- * 2. Client exchanges IdP token for ID-JAG via Token Exchange (RFC 8693)
- * 3. Client presents ID-JAG to this MCP server (RFC 7523 §2.1)
- * 4. This verifier validates the ID-JAG's signature, issuer, audience, expiry
- *
- * @category Auth
- */
-export class EnterpriseAuthVerifier {
-	private readonly _verifier: ExternalTokenVerifier;
-
-	constructor(options: EnterpriseAuthOptions) {
-		this._verifier = new ExternalTokenVerifier({
-			jwksUri: options.jwksUri,
-			issuer: options.issuer,
-			audience: options.audience,
-		});
-	}
 
 	/**
-	 * Validate an ID-JAG (Identity Assertion JWT Authorization Grant).
-	 * @param assertion The JWT assertion from the token exchange.
-	 * @returns Decoded claims with user identity.
+	 * Verify a bearer JWT and normalize it into an {@link AuthContext}.
+	 * @param token Raw JWT string (without "Bearer " prefix).
 	 */
-	async validateAssertion(assertion: string): Promise<TokenClaims> {
-		return this._verifier.verify(assertion);
+	async verifyContext(token: string): Promise<AuthContext> {
+		const claims = await this.verify(token);
+		return buildAuthContext(claims);
 	}
 }
 

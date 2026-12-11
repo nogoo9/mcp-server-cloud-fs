@@ -1,8 +1,8 @@
 // src/vfs.ts
 //
-// VirtualFS — FUSE-inspired write-back overlay.
+// VirtualFS — FUSE-inspired write-back overlay (or stateless pass-through when cache.isPassThrough is true).
 // Provides a coherent filesystem view by overlaying an in-memory inode table,
-// directory index, and tombstone set on top of the backing StorageProvider.
+// directory index, and TTL-pruned tombstone map on top of the backing StorageProvider.
 // All tool handlers use this as their single access point.
 
 import { createHash } from "node:crypto";
@@ -32,11 +32,13 @@ export interface VfsStat {
 	etag?: string;
 }
 
-// ── Persistence keys ───────────────────────────────────────────────────────
+// ── Persistence keys & timings ─────────────────────────────────────────────
 
 const VFS_INODES_KEY = "__vfs__/inodes";
 const VFS_DIRINDEX_KEY = "__vfs__/dirIndex";
 const VFS_TOMBSTONES_KEY = "__vfs__/tombstones";
+const METADATA_PERSIST_DEBOUNCE_MS = 250;
+const TOMBSTONE_TTL_MS = 300_000; // 5 minutes
 
 // ── Serialization helpers ──────────────────────────────────────────────────
 
@@ -97,14 +99,39 @@ function deserializeDirIndex(
 	return m;
 }
 
+function deserializeTombstones(raw: unknown): Map<string, number> {
+	const m = new Map<string, number>();
+	const now = Date.now();
+	if (Array.isArray(raw)) {
+		// Backwards-compatible v0.7.x array format
+		for (const ck of raw) {
+			if (typeof ck === "string") {
+				m.set(ck, now);
+			}
+		}
+		return m;
+	}
+	if (raw !== null && typeof raw === "object") {
+		for (const [ck, deletedAt] of Object.entries(
+			raw as Record<string, unknown>,
+		)) {
+			if (typeof deletedAt === "number" && Number.isFinite(deletedAt)) {
+				m.set(ck, deletedAt);
+			}
+		}
+	}
+	return m;
+}
+
 // ── VirtualFS ──────────────────────────────────────────────────────────────
 
 /**
  * FUSE-inspired write-back overlay filesystem.
  *
  * Provides a coherent filesystem view by overlaying an in-memory inode table,
- * directory index, and tombstone set on top of the backing {@link StorageProvider}.
- * All MCP tool handlers use this as their single access point.
+ * directory index, and TTL-pruned tombstone map on top of the backing {@link StorageProvider}.
+ * When backed by {@link PassThroughCache} (`--no-cache`), operates as a purely stateless
+ * pass-through to the underlying {@link StorageProvider} with zero overlay state.
  *
  * @example
  * ```ts
@@ -123,8 +150,11 @@ export class VirtualFS {
 	/** Directory index: dirKey → set of object keys known to exist under that dir prefix. */
 	private dirIndex = new Map<string, Set<string>>();
 
-	/** Tombstones: cacheKeys of objects removed through this VFS instance. */
-	private tombstones = new Set<string>();
+	/** Tombstones: cacheKey → deletion timestamp (ms) for objects removed through this VFS. */
+	private tombstones = new Map<string, number>();
+
+	private persistTimer: ReturnType<typeof setTimeout> | null = null;
+	private persistDirty = false;
 
 	constructor(
 		private readonly provider: StorageProvider,
@@ -135,9 +165,11 @@ export class VirtualFS {
 
 	/**
 	 * Load persisted VFS metadata from the CacheStore.
-	 * Call once after construction. Safe to call on a cold start (keys simply won't exist).
+	 * No-op in stateless pass-through (`--no-cache`) mode.
 	 */
 	async hydrate(): Promise<void> {
+		if (this.cache.isPassThrough) return;
+
 		const [rawInodes, rawDirIndex, rawTombstones] = await Promise.all([
 			this.cache.get(VFS_INODES_KEY),
 			this.cache.get(VFS_DIRINDEX_KEY),
@@ -170,8 +202,9 @@ export class VirtualFS {
 
 		if (rawTombstones !== null) {
 			try {
-				const parsed = JSON.parse(rawTombstones.toString("utf8")) as string[];
-				this.tombstones = new Set(parsed);
+				const parsed: unknown = JSON.parse(rawTombstones.toString("utf8"));
+				this.tombstones = deserializeTombstones(parsed);
+				this.pruneExpiredTombstones();
 			} catch {
 				// Corrupted — start fresh
 			}
@@ -189,6 +222,10 @@ export class VirtualFS {
 		key: string,
 		range?: { startByte: number; endByte?: number },
 	): Promise<Buffer> {
+		if (this.cache.isPassThrough) {
+			return this.provider.getObject(root, key, range);
+		}
+
 		const ck = toCacheKey(root, key);
 
 		// Cache hit (includes unflushed writes)
@@ -204,14 +241,14 @@ export class VirtualFS {
 		}
 
 		// Tombstoned and not in cache → gone
-		if (this.tombstones.has(ck)) {
+		if (this.isTombstoned(ck)) {
 			throw new Error(`File not found: ${root.scheme}://${root.bucket}/${key}`);
 		}
 
 		// Provider fallback
 		const buffer = await this.provider.getObject(root, key, range);
-		// Only cache full reads (not ranged) when caching is enabled
-		if (!range && !this.cache.isPassThrough) {
+		// Only cache full reads (not ranged)
+		if (!range) {
 			await this.cache.set(ck, buffer);
 			const contentType = await inferContentType(key, buffer);
 			const etag = createHash("sha256").update(buffer).digest("hex");
@@ -230,9 +267,20 @@ export class VirtualFS {
 	 * Resolution order: inode overlay → cache content + headObject → provider headObject.
 	 */
 	async stat(root: ParsedRoot, key: string): Promise<VfsStat> {
+		if (this.cache.isPassThrough) {
+			const info = await this.provider.headObject(root, key);
+			const result: VfsStat = {
+				size: info.size,
+				lastModified: info.lastModified,
+			};
+			if (info.contentType !== undefined) result.contentType = info.contentType;
+			if (info.etag !== undefined) result.etag = info.etag;
+			return result;
+		}
+
 		const ck = toCacheKey(root, key);
 
-		if (this.tombstones.has(ck)) {
+		if (this.isTombstoned(ck)) {
 			throw new Error(`File not found: ${root.scheme}://${root.bucket}/${key}`);
 		}
 
@@ -293,7 +341,6 @@ export class VirtualFS {
 		delimiter?: string,
 		maxKeys?: number,
 	): Promise<ListResult> {
-		// 1. Provider listing (source of truth for objects not touched by VFS)
 		const providerResult = await this.provider.listObjects(
 			root,
 			prefix,
@@ -301,7 +348,13 @@ export class VirtualFS {
 			maxKeys,
 		);
 
-		// Build a mutable copy
+		if (this.cache.isPassThrough) {
+			return providerResult;
+		}
+
+		this.pruneExpiredTombstones();
+
+		// Build a mutable copy filtering active tombstones
 		const objectMap = new Map<string, ObjectInfo>();
 		for (const obj of providerResult.objects) {
 			const ck = toCacheKey(root, obj.key);
@@ -321,14 +374,11 @@ export class VirtualFS {
 				if (this.tombstones.has(ck)) continue;
 
 				if (delimiter) {
-					// With delimiter: check if this key introduces a sub-prefix
 					const rest = objKey.slice(prefix.length);
 					const slashIdx = rest.indexOf(delimiter);
 					if (slashIdx >= 0) {
-						// This key is in a sub-directory — emit as prefix
 						prefixSet.add(prefix + rest.slice(0, slashIdx + 1));
 					} else if (!objectMap.has(objKey)) {
-						// Direct child — add as object
 						const inode = this.inodes.get(ck);
 						const obj: ObjectInfo = {
 							key: objKey,
@@ -340,7 +390,6 @@ export class VirtualFS {
 						objectMap.set(objKey, obj);
 					}
 				} else if (!objectMap.has(objKey)) {
-					// No delimiter — flat listing
 					const inode = this.inodes.get(ck);
 					const obj: ObjectInfo = {
 						key: objKey,
@@ -354,8 +403,7 @@ export class VirtualFS {
 			}
 		}
 
-		// Also check all dirIndex entries whose dirKey is nested under the requested prefix
-		// on a directory boundary (for nested VFS writes).
+		// Also check nested dirIndex entries under a directory boundary
 		const dkBoundary = dk.endsWith("/") ? dk : `${dk}/`;
 		for (const [dKey, keys] of this.dirIndex) {
 			if (dKey === dk) continue;
@@ -365,7 +413,6 @@ export class VirtualFS {
 				if (this.tombstones.has(ck)) continue;
 
 				if (delimiter) {
-					// With delimiter: only emit as sub-prefix
 					const rest = objKey.slice(prefix.length);
 					const slashIdx = rest.indexOf(delimiter);
 					if (slashIdx >= 0) {
@@ -405,7 +452,7 @@ export class VirtualFS {
 
 	/**
 	 * Write content into the VFS. Immediately visible to stat, list, and get.
-	 * Content is flushed to the provider asynchronously via the CacheStore debounce.
+	 * In pass-through mode (`--no-cache`), writes directly to the provider with zero overlay state.
 	 */
 	async put(
 		root: ParsedRoot,
@@ -413,22 +460,22 @@ export class VirtualFS {
 		buffer: Buffer,
 		contentType?: string,
 	): Promise<void> {
-		const ck = toCacheKey(root, key);
-
-		// Write through directly in pass-through mode; otherwise cache + mark dirty
 		if (this.cache.isPassThrough) {
 			await this.provider.putObject(root, key, buffer);
-		} else if (this.cache.writeDirty) {
+			return;
+		}
+
+		const ck = toCacheKey(root, key);
+
+		if (this.cache.writeDirty) {
 			await this.cache.writeDirty(ck, root, key, buffer);
 		} else {
 			await this.cache.set(ck, buffer);
 			this.cache.markDirty(ck, root, key);
 		}
 
-		// Compute content-addressable etag
 		const etag = createHash("sha256").update(buffer).digest("hex");
 
-		// Update inode overlay
 		this.inodes.set(ck, {
 			size: buffer.length,
 			lastModified: new Date(),
@@ -436,13 +483,10 @@ export class VirtualFS {
 			etag,
 		});
 
-		// Register in directory index
 		this.registerInDirIndex(root, key);
-
-		// Clear any tombstone (e.g. re-creating a previously deleted file)
 		this.tombstones.delete(ck);
 
-		await this.persistMetadata();
+		this.schedulePersistMetadata();
 	}
 
 	/**
@@ -450,34 +494,39 @@ export class VirtualFS {
 	 * (for example after an external mutation such as version restore).
 	 */
 	async invalidate(root: ParsedRoot, key: string): Promise<void> {
+		if (this.cache.isPassThrough) return;
+
 		const ck = toCacheKey(root, key);
 		await this.cache.delete(ck);
 		this.inodes.delete(ck);
 		this.removeFromDirIndex(root, key);
 		this.tombstones.delete(ck);
-		await this.persistMetadata();
+		this.schedulePersistMetadata();
 	}
 
 	/**
-	 * Remove an object. Deletes from provider, tombstones in VFS.
-	 * Immediately invisible to stat, list, and get.
+	 * Remove an object. Deletes from provider and tombstones in VFS (unless stateless).
 	 */
 	async remove(root: ParsedRoot, key: string): Promise<void> {
+		if (this.cache.isPassThrough) {
+			await this.provider.deleteObject(root, key);
+			return;
+		}
+
 		const ck = toCacheKey(root, key);
 
 		await this.provider.deleteObject(root, key);
 		await this.cache.delete(ck);
 
-		this.tombstones.add(ck);
+		this.tombstones.set(ck, Date.now());
 		this.inodes.delete(ck);
 		this.removeFromDirIndex(root, key);
 
-		await this.persistMetadata();
+		this.schedulePersistMetadata();
 	}
 
 	/**
 	 * Copy an object. Same-scheme and same-bucket uses server-side copy; cross-bucket uses get+put.
-	 * Destination inode and dirIndex are updated immediately.
 	 */
 	async copy(
 		srcRoot: ParsedRoot,
@@ -485,6 +534,19 @@ export class VirtualFS {
 		dstRoot: ParsedRoot,
 		dstKey: string,
 	): Promise<void> {
+		if (this.cache.isPassThrough) {
+			if (
+				srcRoot.scheme === dstRoot.scheme &&
+				srcRoot.bucket === dstRoot.bucket
+			) {
+				await this.provider.copyObject(srcRoot, srcKey, dstKey);
+			} else {
+				const buffer = await this.provider.getObject(srcRoot, srcKey);
+				await this.provider.putObject(dstRoot, dstKey, buffer);
+			}
+			return;
+		}
+
 		if (
 			srcRoot.scheme === dstRoot.scheme &&
 			srcRoot.bucket === dstRoot.bucket
@@ -494,24 +556,20 @@ export class VirtualFS {
 				await this.cache.flush();
 			}
 
-			// Server-side copy
 			await this.provider.copyObject(srcRoot, srcKey, dstKey);
 			const dstCk = toCacheKey(dstRoot, dstKey);
 
-			// Derive dst inode from src inode or fetch from provider
 			const srcInode = this.inodes.get(srcCk);
 			if (srcInode) {
 				this.inodes.set(dstCk, { ...srcInode, lastModified: new Date() });
 			}
 
-			// Evict destination from content cache (force re-read from provider)
 			await this.cache.delete(dstCk);
 			this.tombstones.delete(dstCk);
 			this.registerInDirIndex(dstRoot, dstKey);
 
-			await this.persistMetadata();
+			this.schedulePersistMetadata();
 		} else {
-			// Cross-bucket or cross-scheme: download + put
 			const buffer = await this.get(srcRoot, srcKey);
 			await this.put(dstRoot, dstKey, buffer);
 		}
@@ -522,29 +580,70 @@ export class VirtualFS {
 	 */
 	async createPrefix(root: ParsedRoot, prefix: string): Promise<void> {
 		await this.provider.createPrefix(root, prefix);
-		// Ensure the prefix shows up in listings
+		if (this.cache.isPassThrough) return;
+
 		const dk = this.dirKey(root, prefix.endsWith("/") ? prefix : `${prefix}/`);
 		if (!this.dirIndex.has(dk)) {
 			this.dirIndex.set(dk, new Set());
 		}
-		await this.persistMetadata();
+		this.schedulePersistMetadata();
 	}
 
 	/**
-	 * Flush all dirty cache entries to the provider. Called on graceful shutdown.
+	 * Flush all dirty cache entries and pending VFS metadata to persistence.
+	 * Called on graceful shutdown or explicit synchronization.
 	 */
 	async flush(): Promise<void> {
 		await this.cache.flush();
+		await this.flushMetadata();
 	}
 
-	// ── Persistence ──────────────────────────────────────────────────────
+	// ── Persistence & Tombstone Pruning ──────────────────────────────────
+
+	private pruneExpiredTombstones(now = Date.now()): void {
+		for (const [ck, deletedAt] of this.tombstones) {
+			if (now - deletedAt > TOMBSTONE_TTL_MS) {
+				this.tombstones.delete(ck);
+			}
+		}
+	}
+
+	private isTombstoned(ck: string): boolean {
+		const deletedAt = this.tombstones.get(ck);
+		if (deletedAt === undefined) return false;
+		if (Date.now() - deletedAt > TOMBSTONE_TTL_MS) {
+			this.tombstones.delete(ck);
+			return false;
+		}
+		return true;
+	}
+
+	private schedulePersistMetadata(): void {
+		if (this.cache.isPassThrough) return;
+		this.persistDirty = true;
+		if (this.persistTimer !== null) {
+			clearTimeout(this.persistTimer);
+		}
+		this.persistTimer = setTimeout(() => {
+			void this.flushMetadata();
+		}, METADATA_PERSIST_DEBOUNCE_MS);
+		if ("unref" in this.persistTimer) {
+			(this.persistTimer as NodeJS.Timeout).unref();
+		}
+	}
 
 	/**
 	 * Serialize the inode table, dirIndex, and tombstones into the CacheStore.
-	 * Uses well-known keys. Not marked dirty (metadata, not file content).
 	 */
-	private async persistMetadata(): Promise<void> {
-		if (this.cache.isPassThrough) return;
+	private async flushMetadata(): Promise<void> {
+		if (this.persistTimer !== null) {
+			clearTimeout(this.persistTimer);
+			this.persistTimer = null;
+		}
+		if (!this.persistDirty || this.cache.isPassThrough) return;
+		this.persistDirty = false;
+		this.pruneExpiredTombstones();
+
 		await Promise.all([
 			this.cache.set(
 				VFS_INODES_KEY,
@@ -556,7 +655,7 @@ export class VirtualFS {
 			),
 			this.cache.set(
 				VFS_TOMBSTONES_KEY,
-				Buffer.from(JSON.stringify([...this.tombstones])),
+				Buffer.from(JSON.stringify(Object.fromEntries(this.tombstones))),
 			),
 		]);
 	}
@@ -570,10 +669,8 @@ export class VirtualFS {
 
 	/**
 	 * Register an object key in the directory index under its parent prefix.
-	 * For key "a/b/c.txt", registers "c.txt" under dirKey "s3://bucket/a/b/".
 	 */
 	private registerInDirIndex(root: ParsedRoot, key: string): void {
-		// Find the parent directory prefix
 		const lastSlash = key.lastIndexOf("/");
 		const parentPrefix = lastSlash >= 0 ? key.slice(0, lastSlash + 1) : "";
 		const dk = this.dirKey(root, parentPrefix);

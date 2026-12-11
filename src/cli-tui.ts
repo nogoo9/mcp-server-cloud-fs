@@ -6,11 +6,33 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { BootstrapArgs } from "./bootstrap.js";
 import { buildVfs, parseNumericFlag, seedDemoContent } from "./bootstrap.js";
 import { parseUri } from "./path-utils.js";
 import { startTui } from "./tui.js";
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+
+function readPackageVersion(): string {
+	for (const candidate of [
+		resolve(MODULE_DIR, "..", "package.json"),
+		resolve(MODULE_DIR, "package.json"),
+	]) {
+		try {
+			const parsed = JSON.parse(readFileSync(candidate, "utf8")) as {
+				version?: unknown;
+			};
+			if (typeof parsed.version === "string" && parsed.version.length > 0) {
+				return parsed.version;
+			}
+		} catch {
+			// try next candidate
+		}
+	}
+	return "0.0.0";
+}
 
 // ── Config file loader ─────────────────────────────────────────────────────
 
@@ -56,8 +78,8 @@ function loadConfigFile(): ConfigFile {
 
 // ── Usage ──────────────────────────────────────────────────────────────────
 
-function usage(): never {
-	console.error(`Usage: cloud-fs [provider] [root-uri...] [options]
+function getUsageText(): string {
+	return `Usage: cloud-fs [provider] [root-uri...] [options]
 
 Interactive shell for cloud object storage.
 
@@ -73,6 +95,9 @@ Providers:
   sqlite  SQLite (persistent local)
 
 Options:
+  -h, --help                 Show this help message and exit
+  -v, --version              Print package version and exit
+  --health-check             Verify root connectivity/credentials and exit
   --region <region>          Provider region (S3, GCS)
   --endpoint <url>           Custom endpoint (S3-compatible)
   --enable-delete            Allow rm and mv commands
@@ -82,14 +107,23 @@ Options:
   --ca-file <path>           PEM CA bundle for S3/Redis TLS
   --cache-store <type>       Cache backend: memory (default), fs, redis
   --cache-ttl <seconds>      Cache TTL (default: 60)
+  --sync-debounce <ms>       Write debounce window in ms (default: 2000)
   --cache-dir <path>         Required when --cache-store fs
-  --no-cache                 Disable caching
+  --no-cache                 Disable caching (stateless pass-through mode)
 
 Config file:
   Reads cloud-fs.json from CWD, then ~/.config/cloud-fs/config.json.
   CLI flags override config file values.
-`);
-	process.exit(1);
+`;
+}
+
+function usage(exitCode = 1): never {
+	if (exitCode === 0) {
+		console.log(getUsageText());
+	} else {
+		console.error(getUsageText());
+	}
+	process.exit(exitCode);
 }
 
 // ── Arg parsing ────────────────────────────────────────────────────────────
@@ -97,12 +131,20 @@ Config file:
 interface TuiCliArgs extends BootstrapArgs {
 	enableDelete: boolean;
 	seedDemo: boolean;
+	healthCheck: boolean;
 }
 
 function parseArgs(argv: string[]): TuiCliArgs {
-	const config = loadConfigFile();
 	const args = argv.slice(2);
+	if (args.includes("--help") || args.includes("-h")) {
+		usage(0);
+	}
+	if (args.includes("--version") || args.includes("-v")) {
+		console.log(readPackageVersion());
+		process.exit(0);
+	}
 
+	const config = loadConfigFile();
 	const validProviders = ["s3", "azure", "gcs", "memory", "sqlite"];
 	let providerName: string | undefined;
 	const rootUris: string[] = [];
@@ -110,6 +152,7 @@ function parseArgs(argv: string[]): TuiCliArgs {
 	let endpoint: string | undefined = config.endpoint;
 	let enableDelete = config.enableDelete ?? false;
 	let seedDemo = config.seedDemo ?? false;
+	let healthCheck = false;
 	let gcsEndpoint: string | undefined = config.gcsEndpoint;
 	let sqliteDb: string | undefined = config.sqliteDb;
 	let caFile: string | undefined = config.caFile;
@@ -140,6 +183,8 @@ function parseArgs(argv: string[]): TuiCliArgs {
 			enableDelete = true;
 		} else if (arg === "--seed-demo") {
 			seedDemo = true;
+		} else if (arg === "--health-check") {
+			healthCheck = true;
 		} else if (arg === "--gcs-endpoint") {
 			gcsEndpoint = args[++i];
 		} else if (arg === "--sqlite-db") {
@@ -176,8 +221,6 @@ function parseArgs(argv: string[]): TuiCliArgs {
 			cacheDir = args[++i];
 		} else if (arg === "--no-cache") {
 			noCache = true;
-		} else if (arg === "--help" || arg === "-h") {
-			usage();
 		} else {
 			console.error(`Unknown argument: ${arg}`);
 			usage();
@@ -210,9 +253,10 @@ function parseArgs(argv: string[]): TuiCliArgs {
 		...(cacheDir !== undefined && { cacheDir }),
 		noCache,
 		enableDelete,
+		seedDemo,
+		healthCheck,
 		...(gcsEndpoint !== undefined && { gcsEndpoint }),
 		...(sqliteDb !== undefined && { sqliteDb }),
-		seedDemo,
 		...(caFile !== undefined && { caFile }),
 	};
 }
@@ -223,7 +267,19 @@ async function main(): Promise<void> {
 	const args = parseArgs(process.argv);
 	const roots = args.rootUris.map(parseUri);
 
-	const { vfs, cleanup } = await buildVfs(args, roots);
+	const { vfs, provider, cleanup } = await buildVfs(args, roots);
+
+	if (args.healthCheck) {
+		const { checkHealth, formatHealthReport } = await import("./health.js");
+		let allHealthy = true;
+		for (const root of roots) {
+			const report = await checkHealth(provider, root, { testWrite: false });
+			process.stdout.write(`${formatHealthReport(report)}\n`);
+			if (!report.readable) allHealthy = false;
+		}
+		await cleanup();
+		process.exit(allHealthy ? 0 : 1);
+	}
 
 	if (args.seedDemo) {
 		await seedDemoContent(vfs, roots);

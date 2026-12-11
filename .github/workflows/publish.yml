@@ -24,7 +24,7 @@ jobs:
         run: bun install
 
       - name: Security audit (runtime dependencies)
-        run: bun audit --prod --audit-level=critical
+        run: bun audit --prod --audit-level=high --ignore=GHSA-hmw2-7cc7-3qxx
 
       - name: Lint
         run: bun run lint
@@ -66,6 +66,21 @@ jobs:
         run: |
           VERSION=${GITHUB_REF#refs/tags/v}
           jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp && mv server.tmp server.json
+
+      - name: Wait for npm package propagation
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          for i in $(seq 1 24); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/@nogoo9%2Fmcp-server-cloud-fs/$VERSION")
+            if [ "$STATUS" = "200" ]; then
+              echo "npm package @nogoo9/mcp-server-cloud-fs@$VERSION is live."
+              exit 0
+            fi
+            echo "Waiting for npm propagation (attempt $i/24, HTTP $STATUS)..."
+            sleep 15
+          done
+          echo "Timed out waiting for npm propagation"
+          exit 1
 
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc

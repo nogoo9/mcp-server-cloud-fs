@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0] — 2026-12-11
+
+### Breaking Changes
+
+- **Removed unimplemented auth stubs** — Removed `--auth builtin`, `--auth-client-credentials`, `--auth-enterprise-idp`, `EnterpriseAuthVerifier`, and `EnterpriseAuthOptions` with explicit CLI migration errors. Narrowed `TransportOptions.auth` to `"none" | "external"` and required both `--auth-issuer` and `--auth-jwks-uri` when `--auth external` is set (`#29`).
+- **Strict default-deny CORS & WebSocket `Origin`** — When `--cors-origin` is omitted, browser origins outside localhost (`localhost`, `127.0.0.1`, `[::1]`) are rejected with `403` across HTTP and WebSocket upgrades (`#29`).
+- **Loopback DNS rebinding protection** — Loopback binds validate `Host` headers against localhost or `--allowed-hosts`, rejecting mismatched hosts with `403` (`/healthz` and `/readyz` exempt) (`#29`).
+- **`move_file` & scope tightening** — Gated `move_file` registration behind `--enable-delete` (matching `delete_file`), required `[cloud-fs:write, cloud-fs:delete]` scopes for `move_file`, enforced `cloud-fs:write` on `get_presigned_url(operation="put")`, enforced `cloud-fs:read`/`cloud-fs:search` on `resources/read`, and enforced per-command scopes across all 19 `shell` commands (`#29`, `#30`).
+- **Fail-closed `expected_etag` & shutdown exit codes** — `edit_file` and `patch_file` now fail closed if `expected_etag` is passed when no ETag is available, and CLI shutdown exits `1` when cache/VFS flush fails (`#33`).
+- **Node.js `>= 20`** — Declared `"engines": { "node": ">=20" }` and upgraded `@modelcontextprotocol/sdk@^1.32.0`, `minimatch@^11.0.1`, and `zod@^4.6.6` (`#31`).
+
+### Security
+
+- **OAuth 2.1 Resource Server & per-session isolation** — Added `createPreflightMiddleware`, RFC 9728 metadata endpoints (`/.well-known/oauth-protected-resource` and `/mcp`), `Mcp-Session-Id` binding to `(subject, scopeHash)`, multi-IdP scope extraction (`scope`, `scp`, `permissions`), WebSocket `Sec-WebSocket-Protocol: mcp, bearer.<token>` auth (echoing only `"mcp"`) + per-message expiry (`4401`) and rate limiting (`-32029` / `1008`), bounded `InMemoryRateLimiter` (`DEFAULT_MAX_BUCKETS = 10_000`) + `--trust-proxy`, and `maxSessions` (`503`) + idle session TTL eviction (`#29`).
+- **Expanded DLP defaults & dependency audit gate** — Added `Private Key` and bounded `Generic Secret` patterns to `DEFAULT_DLP_PATTERNS` (`11` default patterns), applied safe transitive overrides (`body-parser`, `brace-expansion`, `fast-uri`, `hono`, `ip-address`), and upgraded CI/publish gating to `bun audit --prod --audit-level=high` (ignoring only upstream-unpatched `@types/request -> form-data` advisory `GHSA-hmw2-7cc7-3qxx`) (`#30`, `#31`).
+
+### Added
+
+- **Per-session `AppKernel` factory** — Added `AppKernel`, `SessionAuth`, `createAppKernel()`, and `createSessionMcpServer()` in `src/server.ts` and `src/lib.ts`, plus `AuthContext`, `buildAuthContext()`, `getRequiredScopes()`, `extractGrantedScopes()`, `DEFAULT_MAX_BUCKETS`, `SessionServerFactory`, and `createPreflightMiddleware()` (`#29`).
+- **Tool & CLI UX enhancements** — Added `dryRun` preview to `patch_file`, surfaced SHA-256 `etag` in `write_file` and `get_file_info`, and added `--help`/`-h`, `--version`/`-v`, `--health-check`, `--trust-proxy`, `--allowed-hosts`, and `--max-body-bytes` CLI flags (`#37`).
+- **Migration & parity tooling** — Added `docs/guide/whats-new-v1.0.0.md`, `scripts/docs-parity.test.ts`, and automatic npm propagation polling in `publish.yml` (`#36`).
+
+### Changed
+
+- **Stateless `--no-cache` VFS & debounced metadata** — Bypassed `inodes`, `dirIndex`, and `tombstones` overlays completely in `VirtualFS` pass-through mode (`--no-cache`), debounced cached `persistMetadata()` (`250 ms`), and serialized TTL-pruned tombstones (`5 min`) as `Record<string, number>` while preserving `v0.7.x` array hydration compatibility (`#33`).
+- **Documentation & manifest reconciliation** — Synced `README.md`, `CLAUDE.md`, `server.json`, `skills/cloud-fs/`, and VitePress docs to reflect all 31 MCP tools, 19 shell commands, 5 providers, native `node:http`, and OAuth 2.1 Resource Server behavior (`#36`).
+
 ## [0.7.1] — 2026-12-11
 
 ### Security

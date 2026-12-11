@@ -29,6 +29,7 @@ export async function handleGetFileInfo(
 			...(info.contentType !== undefined
 				? [`Content-Type:  ${info.contentType}`]
 				: []),
+			...(info.etag !== undefined ? [`ETag:          ${info.etag}`] : []),
 		];
 		return { content: [{ type: "text", text: lines.join("\n") }] };
 	} catch (err) {

@@ -262,11 +262,56 @@ export function applyLineReplace(
 
 // ── Tool handler ──────────────────────────────────────────────────────────
 
+function formatUnifiedPreview(hunks: Hunk[]): {
+	added: number;
+	removed: number;
+	preview: string;
+} {
+	let added = 0;
+	let removed = 0;
+	const previewLines: string[] = [];
+	for (const hunk of hunks) {
+		previewLines.push(
+			`@@ -${hunk.oldStart},${hunk.oldCount} +${hunk.newStart},${hunk.newCount} @@`,
+		);
+		for (const line of hunk.lines) {
+			if (line.startsWith("+")) added++;
+			else if (line.startsWith("-")) removed++;
+			previewLines.push(line);
+		}
+	}
+	return { added, removed, preview: previewLines.join("\n") };
+}
+
+function formatLineReplacePreview(
+	original: string,
+	replacements: LineReplacement[],
+): { added: number; removed: number; preview: string } {
+	const origLines = original.split("\n");
+	let added = 0;
+	let removed = 0;
+	const previewLines: string[] = [];
+	const ascending = [...replacements].sort((a, b) => a.startLine - b.startLine);
+	for (const r of ascending) {
+		previewLines.push(`@@ ${r.startLine}:${r.endLine} @@`);
+		for (let ln = r.startLine; ln <= r.endLine; ln++) {
+			previewLines.push(`-${origLines[ln - 1] ?? ""}`);
+			removed++;
+		}
+		for (const repLine of r.replacement.split("\n")) {
+			previewLines.push(`+${repLine}`);
+			added++;
+		}
+	}
+	return { added, removed, preview: previewLines.join("\n") };
+}
+
 export async function handlePatchFile(
 	args: {
 		path: string;
 		patch: string;
 		format?: "unified" | "line_replace" | undefined;
+		dryRun?: boolean | undefined;
 		expected_etag?: string | undefined;
 	},
 	ctx: Ctx,
@@ -277,10 +322,16 @@ export async function handlePatchFile(
 		const original = buffer.toString("utf8");
 		const format = args.format ?? "unified";
 
-		// Optimistic concurrency check
+		// Optimistic concurrency check (fail closed if ETag is unavailable)
 		if (args.expected_etag) {
 			const stat = await ctx.vfs.stat(root, key);
-			if (stat.etag && stat.etag !== args.expected_etag) {
+			if (stat.etag === undefined) {
+				return err(
+					`expected_etag requires an object ETag, but none is available for ${args.path}. ` +
+						`Call get_file_info to inspect ETag availability or omit expected_etag to overwrite unconditionally.`,
+				);
+			}
+			if (stat.etag !== args.expected_etag) {
 				return err(
 					`Conflict: file has been modified since last read. ` +
 						`Expected etag: ${args.expected_etag}, current etag: ${stat.etag}. ` +
@@ -290,18 +341,27 @@ export async function handlePatchFile(
 		}
 
 		let result: string;
+		let dryRunSummary: { added: number; removed: number; preview: string };
 		if (format === "unified") {
 			const hunks = parseUnifiedDiff(args.patch);
 			if (hunks.length === 0) {
 				return err("No valid hunks found in unified diff");
 			}
 			result = applyUnifiedDiff(original, hunks);
+			dryRunSummary = formatUnifiedPreview(hunks);
 		} else {
 			const replacements = parseLineReplace(args.patch);
 			if (replacements.length === 0) {
 				return err("No valid line replacement blocks found");
 			}
 			result = applyLineReplace(original, replacements);
+			dryRunSummary = formatLineReplacePreview(original, replacements);
+		}
+
+		if (args.dryRun) {
+			return ok(
+				`[DRY RUN] Would patch ${args.path} (+${dryRunSummary.added}/-${dryRunSummary.removed} lines; no changes written).\n\n${dryRunSummary.preview}`,
+			);
 		}
 
 		const originalLineCount = original.split("\n").length;
@@ -341,6 +401,10 @@ export function registerPatchTools(server: McpServer, ctx: Ctx): void {
 					.enum(["unified", "line_replace"])
 					.optional()
 					.describe('Patch format (default: "unified")'),
+				dryRun: z
+					.boolean()
+					.optional()
+					.describe("Preview patch without writing changes"),
 				expected_etag: z
 					.string()
 					.optional()

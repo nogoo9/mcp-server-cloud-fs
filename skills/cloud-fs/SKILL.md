@@ -89,16 +89,16 @@ the request goes beyond `ls`/`cat`/`grep`. Quick reference:
 | `grep pattern file` | `mcp__cloud-fs__grep_file` |
 | `grep -r pattern dir` | `mcp__cloud-fs__grep_files` |
 | `cp src dst` | `mcp__cloud-fs__copy_file` |
-| `mv src dst` | `mcp__cloud-fs__move_file` |
+| `mv src dst` | `mcp__cloud-fs__move_file` (**requires `--enable-delete`**) |
 | `mkdir dir/` | `mcp__cloud-fs__create_directory` |
 | editing a file | `mcp__cloud-fs__edit_file` |
 | writing a file | `mcp__cloud-fs__write_file` |
 | `stat file` | `mcp__cloud-fs__get_file_info` |
 
-Note: there is **no** `rm` — `mcp__cloud-fs__delete_file` is only present
+Note: `mcp__cloud-fs__delete_file` and `mcp__cloud-fs__move_file` are only present
 when the server was started with `--enable-delete`. If the user wants to
-delete and the tool isn't in the available list, tell them and point at
-`references/config.md` for how to re-enable it.
+delete or move files and those tools aren't in the available list, tell them and point at
+`references/config.md` for how to enable `--enable-delete`.
 
 ### Phase 4 — Run the operation, then offer persistence (first session only)
 

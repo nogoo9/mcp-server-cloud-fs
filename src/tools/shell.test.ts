@@ -2,6 +2,7 @@
 // Unit tests for the shell tool — parser, individual commands, pipelines.
 
 import { describe, expect, mock, test } from "bun:test";
+import { SCOPES } from "../auth/scopes.js";
 import type { ParsedRoot } from "../providers/interface.js";
 import { makeCache, makeProvider, makeVfs } from "./__test-helpers.js";
 // Commands
@@ -817,5 +818,161 @@ describe("find -type d, ls parity, mv self-move, grep hardening", () => {
 			null,
 		);
 		expect(singleOut).toBe("[skipped 1 files > 5 MB]");
+	});
+
+	test("enforces per-command and redirection scopes across all 19 commands", async () => {
+		const { MemoryProvider } = await import("../providers/memory.js");
+		const { PassThroughCache } = await import("../cache/passthrough.js");
+		const memRoot: ParsedRoot = {
+			scheme: "mem",
+			bucket: "scope-sh",
+			prefix: "",
+			uri: "mem://scope-sh",
+		};
+		const { VirtualFS } = await import("../vfs.js");
+		const provider = new MemoryProvider();
+		const vfs = new VirtualFS(provider, new PassThroughCache());
+		await vfs.put(memRoot, "a.txt", Buffer.from("line1\nhello\n"));
+		await vfs.put(memRoot, "j.json", Buffer.from('{"k":"v"}'));
+		await vfs.put(memRoot, "b.txt", Buffer.from("world\n"));
+
+		const baseCtx = (
+			grantedScopes: ShellContext["grantedScopes"],
+		): ShellContext => ({
+			vfs,
+			roots: [memRoot],
+			enableDelete: true,
+			grantedScopes,
+		});
+
+		// echo and piped grep require no extra scope beyond cloud-fs:shell
+		expect(
+			await executeShell("echo hi | grep hi", baseCtx([SCOPES.SHELL])),
+		).toBe("hi");
+
+		// < input redirection requires cloud-fs:read
+		await expect(
+			executeShell("wc -l < mem://scope-sh/a.txt", baseCtx([SCOPES.SHELL])),
+		).rejects.toThrow("Insufficient scope: cloud-fs:read");
+		expect(
+			await executeShell(
+				"wc -l < mem://scope-sh/a.txt",
+				baseCtx([SCOPES.SHELL, SCOPES.READ]),
+			),
+		).toBeDefined();
+
+		// > requires cloud-fs:write; >> requires cloud-fs:read + cloud-fs:write
+		await expect(
+			executeShell("echo x > mem://scope-sh/out.txt", baseCtx([SCOPES.READ])),
+		).rejects.toThrow("Insufficient scope: cloud-fs:write");
+		await expect(
+			executeShell("echo x >> mem://scope-sh/out.txt", baseCtx([SCOPES.WRITE])),
+		).rejects.toThrow("Insufficient scope: cloud-fs:read");
+		await executeShell(
+			"echo x >> mem://scope-sh/out.txt",
+			baseCtx([SCOPES.READ, SCOPES.WRITE]),
+		);
+
+		// READ commands: cat, head, tail, wc, diff, jq, stat, grep file
+		for (const cmd of [
+			"cat mem://scope-sh/a.txt",
+			"head mem://scope-sh/a.txt",
+			"tail mem://scope-sh/a.txt",
+			"wc mem://scope-sh/a.txt",
+			"diff mem://scope-sh/a.txt mem://scope-sh/b.txt",
+			"jq .k mem://scope-sh/j.json",
+			"stat mem://scope-sh/a.txt",
+			"grep hello mem://scope-sh/a.txt",
+		]) {
+			await expect(executeShell(cmd, baseCtx([SCOPES.SEARCH]))).rejects.toThrow(
+				"Insufficient scope: cloud-fs:read",
+			);
+			await expect(
+				executeShell(cmd, baseCtx([SCOPES.READ])),
+			).resolves.toBeDefined();
+		}
+
+		// SEARCH commands: ls, find, du, cd, grep -r / dir
+		for (const cmd of [
+			"ls mem://scope-sh/",
+			"find mem://scope-sh/",
+			"du mem://scope-sh/",
+			"cd mem://scope-sh",
+			"grep -r hello mem://scope-sh",
+			"grep -r hello mem://scope-sh/",
+		]) {
+			await expect(executeShell(cmd, baseCtx([SCOPES.READ]))).rejects.toThrow(
+				"Insufficient scope: cloud-fs:search",
+			);
+			await expect(
+				executeShell(cmd, baseCtx([SCOPES.SEARCH])),
+			).resolves.toBeDefined();
+		}
+
+		// WRITE commands: tee, mkdir, touch
+		for (const cmd of [
+			"echo hi | tee mem://scope-sh/t.txt",
+			"mkdir mem://scope-sh/dir",
+			"touch mem://scope-sh/touched.txt",
+		]) {
+			await expect(executeShell(cmd, baseCtx([SCOPES.READ]))).rejects.toThrow(
+				"Insufficient scope: cloud-fs:write",
+			);
+			await expect(
+				executeShell(cmd, baseCtx([SCOPES.WRITE])),
+			).resolves.toBeDefined();
+		}
+
+		// cp requires READ + WRITE
+		await expect(
+			executeShell(
+				"cp mem://scope-sh/a.txt mem://scope-sh/c.txt",
+				baseCtx([SCOPES.WRITE]),
+			),
+		).rejects.toThrow("Insufficient scope: cloud-fs:read");
+		await expect(
+			executeShell(
+				"cp mem://scope-sh/a.txt mem://scope-sh/c.txt",
+				baseCtx([SCOPES.READ]),
+			),
+		).rejects.toThrow("Insufficient scope: cloud-fs:write");
+		await expect(
+			executeShell(
+				"cp mem://scope-sh/a.txt mem://scope-sh/c.txt",
+				baseCtx([SCOPES.READ, SCOPES.WRITE]),
+			),
+		).resolves.toBeDefined();
+
+		// mv requires WRITE + DELETE; rm requires DELETE
+		await expect(
+			executeShell(
+				"mv mem://scope-sh/c.txt mem://scope-sh/d.txt",
+				baseCtx([SCOPES.WRITE]),
+			),
+		).rejects.toThrow("Insufficient scope: cloud-fs:delete");
+		await expect(
+			executeShell(
+				"mv mem://scope-sh/c.txt mem://scope-sh/d.txt",
+				baseCtx([SCOPES.DELETE]),
+			),
+		).rejects.toThrow("Insufficient scope: cloud-fs:write");
+		await expect(
+			executeShell(
+				"mv mem://scope-sh/c.txt mem://scope-sh/d.txt",
+				baseCtx([SCOPES.WRITE, SCOPES.DELETE]),
+			),
+		).resolves.toBeDefined();
+
+		await expect(
+			executeShell("rm mem://scope-sh/d.txt", baseCtx([SCOPES.WRITE])),
+		).rejects.toThrow("Insufficient scope: cloud-fs:delete");
+		await expect(
+			executeShell("rm mem://scope-sh/d.txt", baseCtx([SCOPES.DELETE])),
+		).resolves.toBeDefined();
+
+		// admin satisfies everything
+		await expect(
+			executeShell("cat mem://scope-sh/a.txt | wc -l", baseCtx([SCOPES.ADMIN])),
+		).resolves.toBeDefined();
 	});
 });

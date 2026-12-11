@@ -5,11 +5,20 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import type { ManagedTransport, TransportOptions } from "./index.js";
+import type {
+	ManagedTransport,
+	SessionServerFactory,
+	TransportOptions,
+} from "./index.js";
 import { isBun } from "./index.js";
+import {
+	createPreflightMiddleware,
+	type PreflightMiddleware,
+} from "./middleware.js";
 import { createSecurityHeaders } from "./security-headers.js";
 
 const DEFAULT_MAX_BODY_BYTES = 10_485_760; // 10 MB
+const SESSION_SWEEP_INTERVAL_MS = 60_000;
 
 class HttpBodyError extends Error {
 	constructor(
@@ -20,8 +29,8 @@ class HttpBodyError extends Error {
 	}
 }
 
-/** Read and parse a JSON request body bounded at maxBytes. Skips GET/DELETE/HEAD/OPTIONS. */
-async function readJsonBody(
+/** Read and parse a JSON request body bounded at maxBytes for Node IncomingMessage. */
+async function readNodeJsonBody(
 	req: IncomingMessage,
 	maxBytes: number,
 ): Promise<unknown> {
@@ -90,6 +99,56 @@ async function readJsonBody(
 	});
 }
 
+/** Read and parse a JSON request body bounded at maxBytes for Web Request (Bun). */
+async function readWebJsonBody(
+	req: Request,
+	maxBytes: number,
+): Promise<unknown> {
+	const rawLen = req.headers.get("content-length");
+	if (rawLen !== null) {
+		const declared = Number(rawLen);
+		if (Number.isFinite(declared) && declared > maxBytes) {
+			throw new HttpBodyError(413, "Payload Too Large");
+		}
+	}
+
+	if (!req.body) return undefined;
+
+	const reader = req.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let totalBytes = 0;
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			totalBytes += value.byteLength;
+			if (totalBytes > maxBytes) {
+				await reader.cancel().catch(() => {});
+				throw new HttpBodyError(413, "Payload Too Large");
+			}
+			chunks.push(value);
+		}
+	} catch (err) {
+		if (err instanceof HttpBodyError) throw err;
+		throw new HttpBodyError(400, "Failed to read request body");
+	}
+
+	if (totalBytes === 0) return undefined;
+	const combined = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const c of chunks) {
+		combined.set(c, offset);
+		offset += c.byteLength;
+	}
+	try {
+		return JSON.parse(new TextDecoder().decode(combined)) as unknown;
+	} catch {
+		throw new HttpBodyError(400, "Invalid JSON body");
+	}
+}
+
 /** Generate a UUID v7 session ID. Falls back to crypto.randomUUID() if uuidv7 is unavailable. */
 async function generateSessionId(): Promise<string> {
 	try {
@@ -98,38 +157,6 @@ async function generateSessionId(): Promise<string> {
 	} catch {
 		return crypto.randomUUID();
 	}
-}
-
-/** Build CORS headers based on options and request origin. */
-function corsHeaders(
-	requestOrigin: string | null,
-	allowedOrigins: string[],
-	isLocalhost: boolean,
-): Record<string, string> {
-	const headers: Record<string, string> = {
-		"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-		"Access-Control-Allow-Headers":
-			"Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, Authorization",
-		"Access-Control-Expose-Headers": "Mcp-Session-Id, Mcp-Protocol-Version",
-		"Access-Control-Max-Age": "86400",
-	};
-
-	if (!requestOrigin) return headers;
-
-	// Localhost dev mode: allow all origins
-	if (isLocalhost && allowedOrigins.length === 0) {
-		headers["Access-Control-Allow-Origin"] = requestOrigin;
-		headers.Vary = "Origin";
-		return headers;
-	}
-
-	// Production: strict allowlist
-	if (allowedOrigins.length === 0 || allowedOrigins.includes(requestOrigin)) {
-		headers["Access-Control-Allow-Origin"] = requestOrigin;
-		headers.Vary = "Origin";
-	}
-
-	return headers;
 }
 
 /** Health check response. */
@@ -169,36 +196,83 @@ function logRequest(
 	console.error(JSON.stringify(entry));
 }
 
+async function resolveSessionServer(
+	serverOrFactory: McpServer | SessionServerFactory,
+	sessionId: string,
+	subject?: string,
+	grantedScopes?: readonly import("../auth/scopes.js").Scope[],
+): Promise<{ server: McpServer; owned: boolean }> {
+	if (typeof serverOrFactory === "function") {
+		const server = await serverOrFactory({
+			sessionId,
+			...(subject !== undefined && { subject }),
+			...(grantedScopes !== undefined && { grantedScopes }),
+		});
+		return { server, owned: true };
+	}
+	return { server: serverOrFactory, owned: false };
+}
+
+interface HttpSessionEntry<TTransport extends Transport> {
+	transport: TTransport;
+	ownedServer?: McpServer | undefined;
+	subject?: string | undefined;
+	scopeHash?: string | undefined;
+	lastActivityAt: number;
+}
+
+function startIdleSweeper<TTransport extends Transport>(
+	sessions: Map<string, HttpSessionEntry<TTransport>>,
+	idleTtlMs: number,
+): ReturnType<typeof setInterval> {
+	const timer = setInterval(() => {
+		const now = Date.now();
+		for (const [sid, entry] of sessions) {
+			if (now - entry.lastActivityAt > idleTtlMs) {
+				sessions.delete(sid);
+				void entry.transport.close().catch(() => {});
+				void entry.ownedServer?.close().catch(() => {});
+			}
+		}
+	}, SESSION_SWEEP_INTERVAL_MS);
+	if ("unref" in timer) {
+		(timer as NodeJS.Timeout).unref();
+	}
+	return timer;
+}
+
 // ------------------------------------------------------------------
 // Bun-native HTTP transport
 // ------------------------------------------------------------------
 
 interface BunServer {
 	stop(closeActiveConnections?: boolean): void;
-	port: number;
-	hostname: string;
+	requestIP?(req: Request): { address: string } | null;
+	port: number | undefined;
+	hostname: string | undefined;
 }
 
 function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 	let bunServer: BunServer | null = null;
+	let sweepTimer: ReturnType<typeof setInterval> | null = null;
+	let preflight: PreflightMiddleware | null = null;
 	let isReady = false;
-	let _mcpServer: McpServer | null = null;
 
-	// Per-session transport map
-	const sessions = new Map<string, WebStandardStreamableHTTPServerTransport>();
-
-	const isLocalhost =
-		options.host === "127.0.0.1" ||
-		options.host === "localhost" ||
-		options.host === "::1";
+	const sessions = new Map<
+		string,
+		HttpSessionEntry<WebStandardStreamableHTTPServerTransport>
+	>();
+	const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+	const maxSessions = options.maxSessions ?? 100;
+	const idleTtlMs = options.sessionIdleTtlMs ?? 1_800_000;
 
 	return {
-		transport: null, // HTTP is multi-session, no single transport
+		transport: null,
 
-		async start(server: McpServer) {
-			_mcpServer = server;
+		async start(serverOrFactory: McpServer | SessionServerFactory) {
+			preflight = createPreflightMiddleware(options);
+			sweepTimer = startIdleSweeper(sessions, idleTtlMs);
 
-			// Resolve security headers once at startup
 			let secHeaders: Record<string, string> = {};
 			if (options.enableSecurityHeaders) {
 				secHeaders = await createSecurityHeaders(
@@ -210,12 +284,10 @@ function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 				port: options.port,
 				hostname: options.host,
 
-				async fetch(req: Request): Promise<Response> {
+				async fetch(req: Request, serverRef: BunServer): Promise<Response> {
 					const startTime = performance.now();
 					const url = new URL(req.url);
-					const origin = req.headers.get("Origin");
 
-					// Helper: apply security headers before returning any response
 					const finalize = (response: Response): Response => {
 						for (const [key, value] of Object.entries(secHeaders)) {
 							response.headers.set(key, value);
@@ -223,76 +295,187 @@ function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 						return response;
 					};
 
-					// CORS preflight
-					if (req.method === "OPTIONS") {
-						const cors = corsHeaders(origin, options.corsOrigins, isLocalhost);
-						if (options.requestLogging)
-							logRequest("OPTIONS", url.pathname, 204, startTime);
-						return finalize(new Response(null, { status: 204, headers: cors }));
+					const withHeaders = (
+						response: Response,
+						extraHeaders: Record<string, string>,
+					): Response => {
+						for (const [key, value] of Object.entries(extraHeaders)) {
+							response.headers.set(key, value);
+						}
+						return finalize(response);
+					};
+
+					const pre = await preflight!.check({
+						method: req.method,
+						pathname: url.pathname,
+						hostHeader: req.headers.get("Host"),
+						originHeader: req.headers.get("Origin"),
+						authorizationHeader: req.headers.get("Authorization"),
+						xForwardedFor: req.headers.get("X-Forwarded-For"),
+						xRealIp: req.headers.get("X-Real-IP"),
+						remoteAddress: serverRef.requestIP?.(req)?.address ?? null,
+					});
+
+					if (pre.kind === "bypass") {
+						const healthResp = healthResponse(url.pathname, isReady);
+						if (healthResp) {
+							if (options.requestLogging) {
+								logRequest(
+									req.method,
+									url.pathname,
+									healthResp.status,
+									startTime,
+								);
+							}
+							return finalize(healthResp);
+						}
 					}
 
-					// Health checks
-					const healthResp = healthResponse(url.pathname, isReady);
-					if (healthResp) {
-						if (options.requestLogging)
-							logRequest(
-								req.method,
-								url.pathname,
-								healthResp.status,
-								startTime,
-							);
-						return finalize(healthResp);
+					if (pre.kind === "response") {
+						if (options.requestLogging) {
+							logRequest(req.method, url.pathname, pre.status, startTime);
+						}
+						return finalize(
+							new Response(pre.body ?? null, {
+								status: pre.status,
+								headers: pre.headers,
+							}),
+						);
 					}
 
-					// Only handle /mcp path
+					const cors = pre.kind === "allow" ? pre.corsHeaders : {};
+					const authContext =
+						pre.kind === "allow" ? pre.authContext : undefined;
+
+					// Only handle /mcp path beyond preflight
 					if (url.pathname !== "/mcp") {
 						if (options.requestLogging)
 							logRequest(req.method, url.pathname, 404, startTime);
-						return finalize(new Response("Not Found", { status: 404 }));
+						return withHeaders(
+							new Response("Not Found", { status: 404 }),
+							cors,
+						);
 					}
 
-					// Resolve or create session transport
+					// Bounded JSON body parsing for POST
+					let parsedBody: unknown;
+					let hasParsedBody = false;
+					if (req.method === "POST") {
+						try {
+							parsedBody = await readWebJsonBody(req, maxBodyBytes);
+							hasParsedBody = parsedBody !== undefined;
+						} catch (err) {
+							const status = err instanceof HttpBodyError ? err.status : 400;
+							const msg = err instanceof Error ? err.message : "Bad Request";
+							if (options.requestLogging) {
+								logRequest(req.method, url.pathname, status, startTime);
+							}
+							return withHeaders(new Response(msg, { status }), cors);
+						}
+					}
+
 					const sessionId = req.headers.get("Mcp-Session-Id");
-					let transport: WebStandardStreamableHTTPServerTransport;
+					let entry: HttpSessionEntry<WebStandardStreamableHTTPServerTransport>;
 
 					if (sessionId && sessions.has(sessionId)) {
-						transport = sessions.get(sessionId)!;
+						entry = sessions.get(sessionId)!;
+						if (options.auth === "external") {
+							if (
+								!authContext ||
+								entry.subject !== authContext.subject ||
+								entry.scopeHash !== authContext.scopeHash
+							) {
+								if (options.requestLogging) {
+									logRequest(
+										req.method,
+										url.pathname,
+										403,
+										startTime,
+										sessionId,
+									);
+								}
+								return withHeaders(
+									new Response("Forbidden: Session mismatch", { status: 403 }),
+									cors,
+								);
+							}
+						}
+						entry.lastActivityAt = Date.now();
 					} else if (!sessionId && req.method === "POST") {
-						// New session — create transport
+						if (sessions.size >= maxSessions) {
+							if (options.requestLogging) {
+								logRequest(req.method, url.pathname, 503, startTime);
+							}
+							return withHeaders(
+								new Response("Service Unavailable: Too many sessions", {
+									status: 503,
+								}),
+								cors,
+							);
+						}
+
 						const newSessionId = await generateSessionId();
-						transport = new WebStandardStreamableHTTPServerTransport({
+						const { server: sessionServer, owned } = await resolveSessionServer(
+							serverOrFactory,
+							newSessionId,
+							authContext?.subject,
+							authContext?.grantedScopes,
+						);
+
+						const transport = new WebStandardStreamableHTTPServerTransport({
 							sessionIdGenerator: () => newSessionId,
 							onsessioninitialized: (sid) => {
-								sessions.set(sid, transport);
+								sessions.set(sid, entry);
 							},
 							onsessionclosed: (sid) => {
+								const closing = sessions.get(sid);
 								sessions.delete(sid);
+								if (closing?.ownedServer) {
+									void closing.ownedServer.close().catch(() => {});
+								}
 							},
 						});
+
+						entry = {
+							transport,
+							...(owned && { ownedServer: sessionServer }),
+							...(authContext && {
+								subject: authContext.subject,
+								scopeHash: authContext.scopeHash,
+							}),
+							lastActivityAt: Date.now(),
+						};
+
 						transport.onclose = () => {
 							if (transport.sessionId) {
 								sessions.delete(transport.sessionId);
 							}
+							if (owned) {
+								void sessionServer.close().catch(() => {});
+							}
 						};
-						await server.connect(transport);
+
+						await sessionServer.connect(transport);
 					} else if (sessionId && !sessions.has(sessionId)) {
 						if (options.requestLogging)
 							logRequest(req.method, url.pathname, 404, startTime);
-						return finalize(new Response("Session not found", { status: 404 }));
+						return withHeaders(
+							new Response("Session not found", { status: 404 }),
+							cors,
+						);
 					} else {
 						if (options.requestLogging)
 							logRequest(req.method, url.pathname, 400, startTime);
-						return finalize(new Response("Bad Request", { status: 400 }));
+						return withHeaders(
+							new Response("Bad Request", { status: 400 }),
+							cors,
+						);
 					}
 
-					// Handle the MCP request
-					const response = await transport.handleRequest(req);
-
-					// Add CORS headers to the response
-					const cors = corsHeaders(origin, options.corsOrigins, isLocalhost);
-					for (const [key, value] of Object.entries(cors)) {
-						response.headers.set(key, value);
-					}
+					const response = await entry.transport.handleRequest(
+						req,
+						hasParsedBody ? { parsedBody } : undefined,
+					);
 
 					if (options.requestLogging) {
 						logRequest(
@@ -300,13 +483,13 @@ function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 							url.pathname,
 							response.status,
 							startTime,
-							transport.sessionId,
+							entry.transport.sessionId,
 						);
 					}
 
-					return finalize(response);
+					return withHeaders(response, cors);
 				},
-			}) as BunServer;
+			}) as unknown as BunServer;
 
 			isReady = true;
 			console.error(
@@ -315,11 +498,19 @@ function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 		},
 
 		async stop() {
-			// Close all active sessions
-			for (const [, transport] of sessions) {
-				await transport.close();
+			if (sweepTimer) {
+				clearInterval(sweepTimer);
+				sweepTimer = null;
+			}
+			for (const [, entry] of sessions) {
+				await entry.transport.close();
+				if (entry.ownedServer) {
+					await entry.ownedServer.close().catch(() => {});
+				}
 			}
 			sessions.clear();
+			preflight?.destroy();
+			preflight = null;
 			bunServer?.stop(true);
 			bunServer = null;
 			isReady = false;
@@ -333,20 +524,27 @@ function createBunHttpTransport(options: TransportOptions): ManagedTransport {
 
 function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 	let httpServer: Server | null = null;
+	let sweepTimer: ReturnType<typeof setInterval> | null = null;
+	let preflight: PreflightMiddleware | null = null;
 	let isReady = false;
-	const sessions = new Map<
-		string,
-		Transport & {
-			handleRequest(req: unknown, res: unknown, body?: unknown): Promise<void>;
-			sessionId?: string;
-		}
-	>();
+
+	type NodeSessionTransport = Transport & {
+		handleRequest(req: unknown, res: unknown, body?: unknown): Promise<void>;
+		sessionId?: string;
+	};
+
+	const sessions = new Map<string, HttpSessionEntry<NodeSessionTransport>>();
+	const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+	const maxSessions = options.maxSessions ?? 100;
+	const idleTtlMs = options.sessionIdleTtlMs ?? 1_800_000;
 
 	return {
 		transport: null,
 
-		async start(server: McpServer) {
-			// Resolve security headers once at startup
+		async start(serverOrFactory: McpServer | SessionServerFactory) {
+			preflight = createPreflightMiddleware(options);
+			sweepTimer = startIdleSweeper(sessions, idleTtlMs);
+
 			let secHeaders: Record<string, string> = {};
 			if (options.enableSecurityHeaders) {
 				secHeaders = await createSecurityHeaders(
@@ -355,16 +553,7 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 			}
 
 			let StreamableTransport: {
-				new (
-					opts: Record<string, unknown>,
-				): Transport & {
-					handleRequest(
-						req: unknown,
-						res: unknown,
-						body?: unknown,
-					): Promise<void>;
-					sessionId?: string;
-				};
+				new (opts: Record<string, unknown>): NodeSessionTransport;
 			};
 
 			try {
@@ -379,21 +568,21 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 				);
 			}
 
-			const isLocalhost =
-				options.host === "127.0.0.1" ||
-				options.host === "localhost" ||
-				options.host === "::1";
-
 			httpServer = createServer(async (req, res) => {
 				const startTime = performance.now();
-				const rawOrigin = req.headers.origin;
-				const origin = typeof rawOrigin === "string" ? rawOrigin : null;
+				const headerVal = (name: string): string | null => {
+					const v = req.headers[name];
+					return typeof v === "string"
+						? v
+						: Array.isArray(v)
+							? v.join(", ")
+							: null;
+				};
 				const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
 				const method = req.method ?? "GET";
 
-				const applyCommonHeaders = () => {
-					const cors = corsHeaders(origin, options.corsOrigins, isLocalhost);
-					for (const [key, value] of Object.entries(cors)) {
+				const applyHeaderMap = (headers: Record<string, string>) => {
+					for (const [key, value] of Object.entries(headers)) {
 						res.setHeader(key, value);
 					}
 					for (const [key, value] of Object.entries(secHeaders)) {
@@ -402,35 +591,52 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 				};
 
 				try {
-					applyCommonHeaders();
+					const pre = await preflight!.check({
+						method,
+						pathname,
+						hostHeader: headerVal("host"),
+						originHeader: headerVal("origin"),
+						authorizationHeader: headerVal("authorization"),
+						xForwardedFor: headerVal("x-forwarded-for"),
+						xRealIp: headerVal("x-real-ip"),
+						remoteAddress: req.socket.remoteAddress ?? null,
+					});
 
-					if (method === "OPTIONS") {
+					if (pre.kind === "bypass") {
+						applyHeaderMap({});
+						if (pathname === "/healthz" && method === "GET") {
+							if (options.requestLogging)
+								logRequest(method, pathname, 200, startTime);
+							res.statusCode = 200;
+							res.setHeader("Content-Type", "application/json");
+							res.end(JSON.stringify({ status: "ok" }));
+							return;
+						}
+						if (pathname === "/readyz" && method === "GET") {
+							const status = isReady ? "ready" : "starting";
+							const code = isReady ? 200 : 503;
+							if (options.requestLogging)
+								logRequest(method, pathname, code, startTime);
+							res.statusCode = code;
+							res.setHeader("Content-Type", "application/json");
+							res.end(JSON.stringify({ status }));
+							return;
+						}
+					}
+
+					if (pre.kind === "response") {
+						applyHeaderMap(pre.headers);
 						if (options.requestLogging)
-							logRequest("OPTIONS", pathname, 204, startTime);
-						res.statusCode = 204;
-						res.end();
+							logRequest(method, pathname, pre.status, startTime);
+						res.statusCode = pre.status;
+						res.end(pre.body);
 						return;
 					}
 
-					if (pathname === "/healthz" && method === "GET") {
-						if (options.requestLogging)
-							logRequest(method, pathname, 200, startTime);
-						res.statusCode = 200;
-						res.setHeader("Content-Type", "application/json");
-						res.end(JSON.stringify({ status: "ok" }));
-						return;
-					}
-
-					if (pathname === "/readyz" && method === "GET") {
-						const status = isReady ? "ready" : "starting";
-						const code = isReady ? 200 : 503;
-						if (options.requestLogging)
-							logRequest(method, pathname, code, startTime);
-						res.statusCode = code;
-						res.setHeader("Content-Type", "application/json");
-						res.end(JSON.stringify({ status }));
-						return;
-					}
+					const cors = pre.kind === "allow" ? pre.corsHeaders : {};
+					const authContext =
+						pre.kind === "allow" ? pre.authContext : undefined;
+					applyHeaderMap(cors);
 
 					if (pathname !== "/mcp") {
 						if (options.requestLogging)
@@ -444,7 +650,7 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 					let body: unknown;
 					if (method === "POST") {
 						try {
-							body = await readJsonBody(req, DEFAULT_MAX_BODY_BYTES);
+							body = await readNodeJsonBody(req, maxBodyBytes);
 						} catch (err) {
 							const status = err instanceof HttpBodyError ? err.status : 400;
 							const message =
@@ -463,31 +669,79 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 						}
 					}
 
-					const rawSessionId = req.headers["mcp-session-id"];
-					const sessionId =
-						typeof rawSessionId === "string" ? rawSessionId : undefined;
-					type SessionTransport = InstanceType<typeof StreamableTransport>;
-					let transport: SessionTransport;
+					const sessionId = headerVal("mcp-session-id") ?? undefined;
+					let entry: HttpSessionEntry<NodeSessionTransport>;
 
 					if (sessionId && sessions.has(sessionId)) {
-						transport = sessions.get(sessionId)!;
+						entry = sessions.get(sessionId)!;
+						if (options.auth === "external") {
+							if (
+								!authContext ||
+								entry.subject !== authContext.subject ||
+								entry.scopeHash !== authContext.scopeHash
+							) {
+								if (options.requestLogging) {
+									logRequest(method, pathname, 403, startTime, sessionId);
+								}
+								res.statusCode = 403;
+								res.setHeader("Content-Type", "text/plain");
+								res.end("Forbidden: Session mismatch");
+								return;
+							}
+						}
+						entry.lastActivityAt = Date.now();
 					} else if (!sessionId && method === "POST") {
+						if (sessions.size >= maxSessions) {
+							if (options.requestLogging)
+								logRequest(method, pathname, 503, startTime);
+							res.statusCode = 503;
+							res.setHeader("Content-Type", "text/plain");
+							res.end("Service Unavailable: Too many sessions");
+							return;
+						}
+
 						const newSessionId = await generateSessionId();
-						transport = new StreamableTransport({
+						const { server: sessionServer, owned } = await resolveSessionServer(
+							serverOrFactory,
+							newSessionId,
+							authContext?.subject,
+							authContext?.grantedScopes,
+						);
+
+						const transport = new StreamableTransport({
 							sessionIdGenerator: () => newSessionId,
 							onsessioninitialized: (sid: string) => {
-								sessions.set(sid, transport);
+								sessions.set(sid, entry);
 							},
 							onsessionclosed: (sid: string) => {
+								const closing = sessions.get(sid);
 								sessions.delete(sid);
+								if (closing?.ownedServer) {
+									void closing.ownedServer.close().catch(() => {});
+								}
 							},
 						});
+
+						entry = {
+							transport,
+							...(owned && { ownedServer: sessionServer }),
+							...(authContext && {
+								subject: authContext.subject,
+								scopeHash: authContext.scopeHash,
+							}),
+							lastActivityAt: Date.now(),
+						};
+
 						transport.onclose = () => {
 							if (transport.sessionId) {
 								sessions.delete(transport.sessionId);
 							}
+							if (owned) {
+								void sessionServer.close().catch(() => {});
+							}
 						};
-						await server.connect(transport);
+
+						await sessionServer.connect(transport);
 					} else if (sessionId && !sessions.has(sessionId)) {
 						if (options.requestLogging)
 							logRequest(method, pathname, 404, startTime);
@@ -504,7 +758,7 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 						return;
 					}
 
-					await transport.handleRequest(req, res, body);
+					await entry.transport.handleRequest(req, res, body);
 
 					if (options.requestLogging) {
 						logRequest(
@@ -512,7 +766,7 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 							pathname,
 							res.statusCode,
 							startTime,
-							transport.sessionId,
+							entry.transport.sessionId,
 						);
 					}
 				} catch (err) {
@@ -548,10 +802,19 @@ function createNodeHttpTransport(options: TransportOptions): ManagedTransport {
 		},
 
 		async stop() {
-			for (const [, transport] of sessions) {
-				await transport.close();
+			if (sweepTimer) {
+				clearInterval(sweepTimer);
+				sweepTimer = null;
+			}
+			for (const [, entry] of sessions) {
+				await entry.transport.close();
+				if (entry.ownedServer) {
+					await entry.ownedServer.close().catch(() => {});
+				}
 			}
 			sessions.clear();
+			preflight?.destroy();
+			preflight = null;
 			const srv = httpServer;
 			if (!srv) {
 				isReady = false;

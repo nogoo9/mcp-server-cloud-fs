@@ -31,8 +31,8 @@ Implements the [MCP Streamable HTTP specification](https://modelcontextprotocol.
 
 ### Dual Runtime Support
 
-- **Bun**: Uses `WebStandardStreamableHTTPServerTransport` with `Bun.serve()` directly — zero Express dependency, maximum performance.
-- **Node.js**: Falls back to `StreamableHTTPServerTransport` with Express. Requires `express` as an optional peer dependency (`npm install express`).
+- **Bun**: Uses `WebStandardStreamableHTTPServerTransport` with `Bun.serve()` directly — zero Express dependency.
+- **Node.js**: Uses `StreamableHTTPServerTransport` directly on Node's built-in `node:http` with a bounded JSON body parser (`--max-body-bytes`, default `10 MB`) — zero Express dependency.
 
 Runtime is auto-detected at startup.
 
@@ -50,16 +50,21 @@ When an EventStore is configured, clients can reconnect and resume receiving mes
 # Basic HTTP server
 cloud-fs-mcp s3 s3://my-bucket --transport http --port 3000
 
-# With authentication
+# With external OAuth 2.1 Resource Server auth
 cloud-fs-mcp s3 s3://my-bucket --transport http --port 3000 \
-  --auth builtin --auth-issuer https://my-server.example.com
+  --auth external \
+  --auth-issuer https://login.example.com/ \
+  --auth-jwks-uri https://login.example.com/.well-known/jwks.json
 
 # Production deployment
 cloud-fs-mcp s3 s3://my-bucket \
   --transport http --port 3000 --host 0.0.0.0 \
-  --auth external --auth-jwks-uri https://login.example.com/.well-known/jwks.json \
+  --auth external \
+  --auth-issuer https://login.example.com/ \
+  --auth-jwks-uri https://login.example.com/.well-known/jwks.json \
   --cors-origin https://app.example.com \
-  --rate-limit 60 --rate-limit-burst 10 \
+  --rate-limit 60 --rate-limit-burst 10 --trust-proxy \
+  --security-headers \
   --request-logging
 ```
 

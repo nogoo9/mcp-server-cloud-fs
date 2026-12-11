@@ -17,26 +17,30 @@ Configure your orchestrator's liveness and readiness probes to use these endpoin
 
 Token bucket rate limiting protects against abuse. **Disabled by default.**
 
-- **In-memory** — per-IP/per-client counters for single-process deployments
-- **Redis** — distributed rate limiting for multi-instance deployments (uses existing optional `ioredis` peer dep)
-- Returns `429 Too Many Requests` with `Retry-After` header when limits are exceeded
+- **Bounded In-Memory (`InMemoryRateLimiter`)** — token bucket per JWT `subject` (when authenticated) or client IP, capped at `DEFAULT_MAX_BUCKETS` (`10,000`) with LRU eviction
+- **`--trust-proxy`** — resolves client IP from `X-Forwarded-For` / `X-Real-IP` behind a reverse proxy (off by default to prevent header spoofing)
+- Returns `429 Too Many Requests` with `Retry-After` on HTTP, and JSON-RPC error `-32029` (closing with `1008` after `10` consecutive throttled messages) on WebSocket
+
+::: tip Multi-Replica Deployments
+Handle global cross-pod rate limiting at your ingress controller or API gateway alongside per-instance server limits.
+:::
 
 ```bash
-# 60 requests/minute with burst of 10
+# 60 requests/minute with burst of 10 behind a trusted proxy
 cloud-fs-mcp s3 s3://my-bucket --transport http \
-  --rate-limit 60 --rate-limit-burst 10
+  --rate-limit 60 --rate-limit-burst 10 --trust-proxy
 ```
 
-## CORS
+## CORS & WebSocket Origin Policy
 
-Cross-Origin Resource Sharing for browser-based MCP clients:
+Cross-Origin Resource Sharing and WebSocket upgrade origin checks:
 
-- Strict origin allowlist — no wildcards in production
+- **Default-deny outside localhost** — when `--cors-origin` is omitted, only `http://` / `https://` origins on `localhost`, `127.0.0.1`, or `[::1]` are permitted; cross-origin requests from anywhere else receive `403 Forbidden` (requests with no `Origin` header pass)
+- Strict origin allowlist — specify repeatable `--cors-origin <origin>` flags in production
 - Exposes `Mcp-Session-Id` and `Mcp-Protocol-Version` headers
-- Localhost auto-allows `*` when `--host 127.0.0.1` (dev convenience)
 
 ```bash
-cloud-fs-mcp s3 s3://my-bucket --transport http \
+cloud-fs-mcp s3 s3://my-bucket --transport http --host 0.0.0.0 \
   --cors-origin https://app.example.com \
   --cors-origin https://staging.example.com
 ```
@@ -202,13 +206,15 @@ Use `checkHealth()` and `formatHealthReport()` from the SDK to validate credenti
 ```typescript
 import { checkHealth, formatHealthReport } from "@nogoo9/mcp-server-cloud-fs";
 
-const report = await checkHealth(provider, roots);
-if (!report.healthy) {
+const report = await checkHealth(provider, root, { testWrite: false });
+if (!report.readable) {
   console.error(formatHealthReport(report));
   process.exit(1);
 }
 ```
 :::
+
+For CLI preflight checks without starting a transport, run `cloud-fs-mcp <provider> <root-uri> --health-check` (exits `0` if readable, `1` otherwise).
 
 ## DLP Content Sanitization
 
@@ -220,13 +226,15 @@ The Data Loss Prevention (DLP) middleware redacts sensitive content from tool re
 |---------|-------|---------------|
 | AWS Access Key | `AWS_KEY` | `AKIAIOSFODNN7EXAMPLE` |
 | AWS Secret Key | `AWS_SECRET` | `wJalrXUtnFEMI/K7MDENG/...` |
+| Generic Secret (40-char hex) | `SECRET` | `secret_key=<40-hex>` |
 | Email Address | `EMAIL` | `alice@example.com` |
 | US SSN | `SSN` | `123-45-6789` |
-| Credit Card | `CC` | `4111 1111 1111 1111` |
+| Credit Card (16-digit) | `CC` | `4111 1111 1111 1111` |
 | JWT Token | `JWT` | `eyJhbGciOiJI...` |
-| Generic Secret | `GENERIC_SECRET` | `password="s3cr3t"` |
-| API Key | `API_KEY` | `sk-abc123...`, `sk_live_...` |
+| OpenAI API Key | `API_KEY` | `sk-...` |
+| Stripe Key | `API_KEY` | `sk_live_...` / `pk_live_...` |
 | Private Key | `PRIVATE_KEY` | `-----BEGIN RSA PRIVATE KEY-----` |
+| Generic Secret | `SECRET` | `password=super_secret_value_123456`, `api_key=...`, `access_token=...` |
 
 ### Usage
 
@@ -241,7 +249,7 @@ All tool responses are scanned and redacted inline. The redaction count is logge
 Import `sanitizeContent` and `DEFAULT_DLP_PATTERNS` from the SDK to use DLP in custom integrations:
 
 ```typescript
-import { sanitizeContent, DEFAULT_DLP_PATTERNS } from "@nogoo9/mcp-server-cloud-fs/middleware/dlp";
+import { sanitizeContent, DEFAULT_DLP_PATTERNS } from "@nogoo9/mcp-server-cloud-fs";
 
 const { sanitized, redactionCount } = sanitizeContent(text, DEFAULT_DLP_PATTERNS);
 ```
@@ -249,15 +257,13 @@ const { sanitized, redactionCount } = sanitizeContent(text, DEFAULT_DLP_PATTERNS
 
 ## DNS Rebinding Protection
 
-Automatically applied when binding to localhost addresses. Validates the `Host` header against allowed hostnames to prevent DNS rebinding attacks.
+Automatically applied when binding to loopback addresses (`127.0.0.1`, `localhost`, `::1`). Validates the `Host` header against localhost or `--allowed-hosts` (`403` on mismatch; `/healthz` and `/readyz` exempt).
 
 ## Graceful Shutdown
 
-On `SIGINT` / `SIGTERM`, the server:
+On `SIGINT` / `SIGTERM` / STDIO `EOF`, the server:
 
-1. Stops accepting new connections
-2. Waits for in-flight requests to complete
-3. Flushes all dirty VFS entries to the storage provider
-4. Exits cleanly
-
-This prevents data loss from unflushed writes.
+1. Stops accepting new connections and closes active session transports/servers
+2. Flushes all dirty VFS entries and metadata to the storage provider
+3. Closes any open `FileAuditSink` stream
+4. Exits `0` on clean flush or `1` if flushing fails

@@ -26,12 +26,13 @@ describe("handleWriteFile", () => {
 		expect(cache.markDirty).toHaveBeenCalled();
 	});
 
-	it("returns success message", async () => {
+	it("returns success message including byte count and SHA-256 etag", async () => {
 		const result = await handleWriteFile(
 			{ path: "s3://test-bucket/file.txt", content: "data" },
 			ctx(),
 		);
-		expect(result.content[0]?.text).toContain("Successfully");
+		expect(result.content[0]?.text).toContain("Successfully wrote");
+		expect(result.content[0]?.text).toContain("(4 bytes, etag:");
 	});
 
 	it("returns error for path outside allowed roots", async () => {
@@ -146,5 +147,32 @@ describe("handleEditFile", () => {
 		expect(res.isError).toBeUndefined();
 		const readback = await c.vfs.get(roots[0]!, "file.txt");
 		expect(readback.toString()).toBe("price is $& $$ $1 $' $` today");
+	});
+
+	it("fails closed when expected_etag is passed but no ETag is available", async () => {
+		const provider = makeProvider({
+			getObject: mock(async () => Buffer.from("hello world")),
+			headObject: mock(async (_r, key) => ({
+				key,
+				size: 11,
+				lastModified: new Date(),
+			})),
+		});
+		const _c = ctx(provider, makeCache(undefined));
+		// PassThrough-like miss: makeCache() misses headObject with undefined etag if not cached
+		const { PassThroughCache } = await import("../cache/passthrough.js");
+		const vfs = makeVfs(provider, new PassThroughCache());
+		const res = await handleEditFile(
+			{
+				path: "s3://test-bucket/file.txt",
+				edits: [{ oldText: "hello", newText: "hi" }],
+				expected_etag: "any-etag",
+			},
+			{ vfs, roots },
+		);
+		expect(res.isError).toBe(true);
+		expect(res.content[0]?.text).toContain(
+			"expected_etag requires an object ETag, but none is available",
+		);
 	});
 });

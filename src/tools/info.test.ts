@@ -16,12 +16,13 @@ const ctx = (
 			size: 1234,
 			lastModified: new Date("2025-06-15T12:00:00Z"),
 			contentType: "text/plain",
+			etag: "deadbeef1234",
 		})),
 	}),
 ) => ({ vfs: makeVfs(p, makeCache()), roots });
 
 describe("handleGetFileInfo", () => {
-	it("returns file metadata including size, lastModified, contentType", async () => {
+	it("returns file metadata including size, lastModified, contentType, and etag", async () => {
 		const result = await handleGetFileInfo(
 			{ path: "s3://test-bucket/allowed/file.txt" },
 			ctx(),
@@ -30,6 +31,8 @@ describe("handleGetFileInfo", () => {
 		expect(text).toContain("1234");
 		expect(text).toContain("text/plain");
 		expect(text).toContain("2025");
+		expect(text).toContain("ETag:");
+		expect(text).toContain("deadbeef1234");
 	});
 
 	it("returns error for path outside allowed roots", async () => {

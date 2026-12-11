@@ -5,7 +5,7 @@ import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
 import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = Pick<ToolContext, "vfs" | "roots">;
+type Ctx = Pick<ToolContext, "vfs" | "roots" | "enableDelete">;
 
 export async function handleMoveFile(
 	args: { source: string; destination: string },
@@ -41,6 +41,7 @@ export async function handleMoveFile(
 }
 
 export function registerMoveTools(server: McpServer, ctx: Ctx): void {
+	if (!ctx.enableDelete) return;
 	server.registerTool(
 		"move_file",
 		{

@@ -2,7 +2,7 @@
 import { describe, expect, it, mock } from "bun:test";
 import { parseUri } from "../path-utils.js";
 import { makeCache, makeProvider, makeVfs } from "./__test-helpers.js";
-import { handleMoveFile } from "./move.js";
+import { handleMoveFile, registerMoveTools } from "./move.js";
 
 const roots = [parseUri("s3://bucket-a"), parseUri("s3://bucket-b")];
 
@@ -124,5 +124,27 @@ describe("handleMoveFile — validation", () => {
 		);
 		expect(missingRes.isError).toBe(true);
 		expect(missingRes.content[0]?.text).toContain("File not found");
+	});
+});
+
+describe("registerMoveTools — enableDelete gate", () => {
+	it("registers move_file only when enableDelete is true", () => {
+		const registeredOff: string[] = [];
+		const serverOff = {
+			registerTool: mock((name: string) => {
+				registeredOff.push(name);
+			}),
+		} as unknown as Parameters<typeof registerMoveTools>[0];
+		registerMoveTools(serverOff, { ...ctx(), enableDelete: false });
+		expect(registeredOff).not.toContain("move_file");
+
+		const registeredOn: string[] = [];
+		const serverOn = {
+			registerTool: mock((name: string) => {
+				registeredOn.push(name);
+			}),
+		} as unknown as Parameters<typeof registerMoveTools>[0];
+		registerMoveTools(serverOn, { ...ctx(), enableDelete: true });
+		expect(registeredOn).toContain("move_file");
 	});
 });

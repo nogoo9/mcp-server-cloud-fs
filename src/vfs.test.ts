@@ -370,10 +370,11 @@ describe("VirtualFS.copy", () => {
 });
 
 describe("VirtualFS.hydrate / persist", () => {
-	it("round-trips inode metadata through cache", async () => {
+	it("round-trips inode metadata through cache when flushed", async () => {
 		const cache = makeCache();
 		const vfs1 = new VirtualFS(makeProvider(), cache);
 		await vfs1.put(root, "file.txt", Buffer.from("hello"));
+		await vfs1.flush();
 
 		// Create a new VFS sharing the same cache and hydrate
 		const vfs2 = new VirtualFS(makeProvider(), cache);
@@ -383,8 +384,96 @@ describe("VirtualFS.hydrate / persist", () => {
 		expect(st.size).toBe(5);
 	});
 
+	it("debounces rapid metadata writes and persists on flush", async () => {
+		const cache = makeCache();
+		const vfs = new VirtualFS(makeProvider(), cache);
+		await vfs.put(root, "a.txt", Buffer.from("a"));
+		await vfs.put(root, "b.txt", Buffer.from("b"));
+		// Only object sets happened so far (metadata is debounced)
+		expect(cache.set).toHaveBeenCalledTimes(2);
+
+		await vfs.flush();
+		// flushMetadata writes inodes, dirIndex, tombstones (3 keys)
+		expect(cache.set).toHaveBeenCalledTimes(5);
+	});
+
+	it("prunes expired tombstones and hydrates both v0.7.x array and v1.0.0 map formats", async () => {
+		const store = new Map<string, Buffer>();
+		const cache: CacheStore = {
+			get: mock(async (k: string) => store.get(k) ?? null),
+			set: mock(async (k: string, v: Buffer) => {
+				store.set(k, v);
+			}),
+			markDirty: mock(() => {}),
+			isDirty: mock(() => false),
+			dirtyEntries: mock(() => []),
+			delete: mock(async (k: string) => {
+				store.delete(k);
+			}),
+			clear: mock(async () => {
+				store.clear();
+			}),
+			flush: mock(async () => {}),
+		};
+
+		// Expired tombstone (> 5 min old) is pruned on hydrate/get
+		store.set(
+			"__vfs__/tombstones",
+			Buffer.from(
+				JSON.stringify({
+					"s3://test-bucket/old.txt": Date.now() - 400_000,
+					"s3://test-bucket/fresh.txt": Date.now(),
+				}),
+			),
+		);
+		const vfsMap = new VirtualFS(makeProvider(), cache);
+		await vfsMap.hydrate();
+		await expect(vfsMap.stat(root, "old.txt")).resolves.toBeDefined();
+		await expect(vfsMap.stat(root, "fresh.txt")).rejects.toThrow(
+			"File not found",
+		);
+
+		// v0.7.x string[] legacy format stays readable
+		store.set(
+			"__vfs__/tombstones",
+			Buffer.from(JSON.stringify(["s3://test-bucket/legacy.txt"])),
+		);
+		const vfsLegacy = new VirtualFS(makeProvider(), cache);
+		await vfsLegacy.hydrate();
+		await expect(vfsLegacy.stat(root, "legacy.txt")).rejects.toThrow(
+			"File not found",
+		);
+	});
+
 	it("hydrate is safe on empty cache (no-op)", async () => {
 		const vfs = new VirtualFS(makeProvider(), makeCache());
 		await vfs.hydrate(); // should not throw
+	});
+});
+
+describe("VirtualFS stateless --no-cache mode (PassThroughCache)", () => {
+	it("maintains zero overlay state and reflects external provider changes immediately", async () => {
+		const { MemoryProvider } = await import("./providers/memory.js");
+		const { PassThroughCache } = await import("./cache/passthrough.js");
+		const provider = new MemoryProvider();
+		const vfs = new VirtualFS(provider, new PassThroughCache());
+
+		// Write via VFS goes directly to provider
+		await vfs.put(root, "a.txt", Buffer.from("v1"));
+		expect((await provider.getObject(root, "a.txt")).toString()).toBe("v1");
+
+		// External mutation directly in provider is visible without invalidation
+		await provider.putObject(root, "a.txt", Buffer.from("v2-external"));
+		await provider.putObject(root, "b.txt", Buffer.from("extra"));
+		expect((await vfs.get(root, "a.txt")).toString()).toBe("v2-external");
+		expect((await vfs.stat(root, "a.txt")).size).toBe(11);
+		const listed = await vfs.list(root, "");
+		expect(listed.objects.map((o) => o.key).sort()).toEqual(["a.txt", "b.txt"]);
+
+		// Delete via VFS removes from provider without leaving tombstones blocking external recreate
+		await vfs.remove(root, "a.txt");
+		await expect(vfs.stat(root, "a.txt")).rejects.toThrow();
+		await provider.putObject(root, "a.txt", Buffer.from("recreated"));
+		expect((await vfs.get(root, "a.txt")).toString()).toBe("recreated");
 	});
 });

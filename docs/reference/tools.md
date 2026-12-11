@@ -17,8 +17,8 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `write_file` | `path`, `content` | Write/overwrite a file. Flushed after debounce window. |
-| `edit_file` | `path`, `edits[]`, `dryRun?`, `expected_etag?` | Apply `{ oldText, newText }` edits. Preview with `dryRun`. Optional ETag conflict detection. |
+| `write_file` | `path`, `content` | Write/overwrite a file. Returns byte count and SHA-256 `etag`. Flushed after debounce window (or awaited directly with `--no-cache`). |
+| `edit_file` | `path`, `edits[]`, `dryRun?`, `expected_etag?` | Apply `{ oldText, newText }` edits. Preview with `dryRun`. Fails closed when `expected_etag` is passed and no ETag is available. |
 
 ## Directory Tools
 
@@ -33,7 +33,7 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `move_file` | `source`, `destination` | Move file. Server-side copy + delete for same-bucket. |
+| `move_file` | `source`, `destination` | Move file (server-side copy + delete for same-bucket; self-move is a no-op). **Requires `--enable-delete`.** |
 | `copy_file` ✨ | `source`, `destination` | Copy file. Server-side for same-bucket. |
 | `delete_file` ✨ | `path` | Delete file. **Requires `--enable-delete`.** |
 
@@ -49,7 +49,7 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `get_file_info` | `path` | File metadata: size, last-modified, content type. |
+| `get_file_info` | `path` | File metadata: size, last-modified, content type, and `ETag`. |
 | `list_allowed_directories` | _(none)_ | List configured root URIs. |
 
 > ✨ = Extended tool (not in standard mcp-server-filesystem)
@@ -67,7 +67,7 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `get_presigned_url` ☁️ | `path`, `operation?`, `expires_in?` | Generate a temporary access URL (default: GET, 1 hour). |
+| `get_presigned_url` ☁️ | `path`, `operation?`, `expires_in?` | Generate a temporary access URL (`operation="get"` default requires `cloud-fs:read`; `operation="put"` requires `cloud-fs:write`). |
 | `get_object_metadata` ☁️ | `path` | Get size, content type, last modified, custom metadata, and tags. |
 | `set_object_tags` ☁️ | `path`, `tags` | Replace object tags with key-value pairs. |
 | `search_by_tag` ☁️ | `path`, `tags`, `recursive?` | Find objects matching tag filters (AND logic). |
@@ -80,7 +80,7 @@ All paths are cloud URIs — e.g. `s3://my-bucket/path/to/file.txt`. The server 
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `patch_file` 🩹 | `path`, `patch`, `format?`, `expected_etag?` | Apply unified diffs or line-range replacements atomically in a single tool call. |
+| `patch_file` 🩹 | `path`, `patch`, `format?`, `dryRun?`, `expected_etag?` | Apply unified diffs or line-range replacements atomically in a single tool call (`dryRun` previews without writing). |
 
 Two patch formats are supported:
 

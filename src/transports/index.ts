@@ -3,9 +3,15 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { SessionAuth } from "../server.js";
 
 /** Supported transport protocols. @category Transports */
 export type TransportType = "stdio" | "http" | "ws";
+
+/** Factory invoked per session/connection to create an isolated {@link McpServer}. @category Transports */
+export type SessionServerFactory = (
+	sessionAuth: SessionAuth,
+) => Promise<McpServer> | McpServer;
 
 /**
  * Configuration for HTTP and WebSocket transports.
@@ -17,24 +23,30 @@ export interface TransportOptions {
 	port: number;
 	/** Bind address for http/ws transports. Default: "127.0.0.1". */
 	host: string;
-	/** Allowed CORS origins. Empty = restrict in production, allow-all for localhost dev. */
+	/** Allowed CORS / WS origins. Empty = localhost-only default-deny. */
 	corsOrigins: string[];
 	/** Auth mode. */
-	auth: "none" | "builtin" | "external";
-	/** OAuth issuer URL (builtin mode). */
+	auth: "none" | "external";
+	/** OAuth issuer URL (validated against `iss` and advertised via RFC 9728). */
 	authIssuer?: string | undefined;
 	/** JWKS URI for token verification (external mode). */
 	authJwksUri?: string | undefined;
 	/** Expected token audience (external mode). */
 	authAudience?: string | undefined;
-	/** Enable ext-auth Client Credentials flow. */
-	authClientCredentials: boolean;
-	/** Enterprise IdP URL for ext-auth Enterprise-Managed Authorization. */
-	authEnterpriseIdp?: string | undefined;
 	/** Rate limit requests per minute per client. 0 = disabled (default). */
 	rateLimit: number;
 	/** Rate limit burst allowance. Default: 10. */
 	rateLimitBurst: number;
+	/** Trust `X-Forwarded-For` / `X-Real-IP` headers for rate-limiting behind a proxy. Default: false. */
+	trustProxy: boolean;
+	/** Extra `Host` header values permitted on loopback binds (DNS rebinding allowlist). */
+	allowedHosts: string[];
+	/** Maximum HTTP JSON body size or WebSocket payload length in bytes. Default: 10 MB. */
+	maxBodyBytes: number;
+	/** Maximum concurrent HTTP/WS sessions before returning 503. Default: 100. */
+	maxSessions: number;
+	/** Idle session eviction TTL in ms. Default: 1_800_000 (30 min). */
+	sessionIdleTtlMs: number;
 	/** Enable structured JSON request logging to stderr. */
 	requestLogging: boolean;
 	/** Enable security headers via nosecone (requires nosecone peer dependency). */
@@ -48,9 +60,13 @@ export const DEFAULT_TRANSPORT_OPTIONS: TransportOptions = {
 	host: "127.0.0.1",
 	corsOrigins: [],
 	auth: "none",
-	authClientCredentials: false,
 	rateLimit: 0,
 	rateLimitBurst: 10,
+	trustProxy: false,
+	allowedHosts: [],
+	maxBodyBytes: 10_485_760,
+	maxSessions: 100,
+	sessionIdleTtlMs: 1_800_000,
 	requestLogging: false,
 	enableSecurityHeaders: false,
 };
@@ -63,8 +79,8 @@ export const DEFAULT_TRANSPORT_OPTIONS: TransportOptions = {
 export interface ManagedTransport {
 	/** The underlying SDK transport (or null for HTTP/WS where transport is per-session). */
 	transport: Transport | null;
-	/** Start the server. For STDIO, connects the transport. For HTTP/WS, starts listening. */
-	start(server: McpServer): Promise<void>;
+	/** Start the server. Accepts a single {@link McpServer} or a per-session {@link SessionServerFactory}. */
+	start(serverOrFactory: McpServer | SessionServerFactory): Promise<void>;
 	/** Graceful stop. */
 	stop(): Promise<void>;
 }

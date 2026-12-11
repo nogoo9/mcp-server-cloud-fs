@@ -3,14 +3,18 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { ManagedTransport } from "./index.js";
+import type { ManagedTransport, SessionServerFactory } from "./index.js";
 
 export function createStdioTransport(): ManagedTransport {
 	const transport = new StdioServerTransport();
 
 	return {
 		transport,
-		async start(server: McpServer) {
+		async start(serverOrFactory: McpServer | SessionServerFactory) {
+			const server =
+				typeof serverOrFactory === "function"
+					? await serverOrFactory({})
+					: serverOrFactory;
 			await server.connect(transport);
 		},
 		async stop() {

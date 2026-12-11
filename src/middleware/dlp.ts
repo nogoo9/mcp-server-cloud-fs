@@ -69,6 +69,17 @@ export const DEFAULT_DLP_PATTERNS: DlpPattern[] = [
 		pattern: /(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{20,}/g,
 		replacement: "[REDACTED:API_KEY]",
 	},
+	{
+		name: "Private Key",
+		pattern: /-----BEGIN (?:RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----/g,
+		replacement: "[REDACTED:PRIVATE_KEY]",
+	},
+	{
+		name: "Generic Secret",
+		pattern:
+			/\b(?:secret|password|passwd|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?[A-Za-z0-9/+=._-]{16,128}["']?/gi,
+		replacement: "[REDACTED:SECRET]",
+	},
 ];
 
 /**

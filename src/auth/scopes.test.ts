@@ -2,7 +2,9 @@
 import { describe, expect, test } from "bun:test";
 import {
 	ALL_SCOPES,
+	extractGrantedScopes,
 	getRequiredScope,
+	getRequiredScopes,
 	hasScope,
 	parseScopes,
 	SCOPES,
@@ -62,6 +64,20 @@ describe("getRequiredScope", () => {
 	});
 });
 
+describe("getRequiredScopes", () => {
+	test("returns multiple scopes for move_file and backwards-compatible primary scope", () => {
+		expect(getRequiredScopes("move_file")).toEqual([
+			SCOPES.WRITE,
+			SCOPES.DELETE,
+		]);
+		expect(getRequiredScope("move_file")).toBe(SCOPES.WRITE);
+	});
+
+	test("returns empty array for unknown tool", () => {
+		expect(getRequiredScopes("nonexistent_tool")).toEqual([]);
+	});
+});
+
 describe("hasScope", () => {
 	test("grants access with matching scope", () => {
 		expect(hasScope(["cloud-fs:read"], "read_file")).toBe(true);
@@ -94,6 +110,13 @@ describe("hasScope", () => {
 	test("returns false for unknown tool (no matching scope)", () => {
 		expect(hasScope(["cloud-fs:read"], "nonexistent_tool")).toBe(false);
 	});
+
+	test("move_file requires both write and delete scopes", () => {
+		expect(hasScope([SCOPES.WRITE], "move_file")).toBe(false);
+		expect(hasScope([SCOPES.DELETE], "move_file")).toBe(false);
+		expect(hasScope([SCOPES.WRITE, SCOPES.DELETE], "move_file")).toBe(true);
+		expect(hasScope([SCOPES.ADMIN], "move_file")).toBe(true);
+	});
 });
 
 describe("parseScopes", () => {
@@ -117,5 +140,29 @@ describe("parseScopes", () => {
 			"cloud-fs:read",
 			"cloud-fs:write",
 		]);
+	});
+});
+
+describe("extractGrantedScopes", () => {
+	test("extracts from space-delimited scope string, scp string/array, and permissions", () => {
+		expect(
+			extractGrantedScopes({
+				scope: "cloud-fs:read unknown:scope cloud-fs:read",
+				scp: ["cloud-fs:write", "email"],
+				permissions: ["cloud-fs:search"],
+			}),
+		).toEqual([SCOPES.READ, SCOPES.WRITE, SCOPES.SEARCH]);
+
+		expect(
+			extractGrantedScopes({
+				scp: "cloud-fs:delete cloud-fs:shell",
+			}),
+		).toEqual([SCOPES.DELETE, SCOPES.SHELL]);
+	});
+
+	test("returns empty array when no recognized scope claims exist", () => {
+		expect(extractGrantedScopes({ sub: "user-1", scope: "openid" })).toEqual(
+			[],
+		);
 	});
 });
