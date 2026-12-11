@@ -98,21 +98,29 @@ export class S3Provider implements StorageProvider {
 		key: string,
 		content: Buffer,
 	): Promise<void> {
-		await this.client.send(
-			new PutObjectCommand({
-				...this.defaultPutOptions,
-				Bucket: root.bucket,
-				Key: key,
-				Body: content,
-				ContentType: await inferContentType(key, content),
-			}),
-		);
+		try {
+			await this.client.send(
+				new PutObjectCommand({
+					...this.defaultPutOptions,
+					Bucket: root.bucket,
+					Key: key,
+					Body: content,
+					ContentType: await inferContentType(key, content),
+				}),
+			);
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, key);
+		}
 	}
 
 	async deleteObject(root: ParsedRoot, key: string): Promise<void> {
-		await this.client.send(
-			new DeleteObjectCommand({ Bucket: root.bucket, Key: key }),
-		);
+		try {
+			await this.client.send(
+				new DeleteObjectCommand({ Bucket: root.bucket, Key: key }),
+			);
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, key);
+		}
 	}
 
 	async copyObject(
@@ -120,72 +128,103 @@ export class S3Provider implements StorageProvider {
 		srcKey: string,
 		dstKey: string,
 	): Promise<void> {
-		await this.client.send(
-			new CopyObjectCommand({
-				Bucket: root.bucket,
-				CopySource: `${root.bucket}/${srcKey}`,
-				Key: dstKey,
-			}),
-		);
+		const encodedSrcKey = srcKey.split("/").map(encodeURIComponent).join("/");
+		try {
+			await this.client.send(
+				new CopyObjectCommand({
+					Bucket: root.bucket,
+					CopySource: `${encodeURIComponent(root.bucket)}/${encodedSrcKey}`,
+					Key: dstKey,
+				}),
+			);
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, srcKey);
+		}
 	}
 
 	async headObject(root: ParsedRoot, key: string): Promise<ObjectInfo> {
-		const resp = await this.client.send(
-			new HeadObjectCommand({ Bucket: root.bucket, Key: key }),
-		);
-		return {
-			key,
-			size: resp.ContentLength ?? 0,
-			lastModified: resp.LastModified ?? new Date(),
-			...(resp.ContentType !== undefined && { contentType: resp.ContentType }),
-		};
+		try {
+			const resp = await this.client.send(
+				new HeadObjectCommand({ Bucket: root.bucket, Key: key }),
+			);
+			const etag = resp.ETag?.replace(/^"|"$/g, "");
+			return {
+				key,
+				size: resp.ContentLength ?? 0,
+				lastModified: resp.LastModified ?? new Date(),
+				...(resp.ContentType !== undefined && {
+					contentType: resp.ContentType,
+				}),
+				...(etag !== undefined && { etag }),
+			};
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, key);
+		}
 	}
 
 	async listObjects(
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
 		const objects: ObjectInfo[] = [];
 		const prefixes: string[] = [];
 		let continuationToken: string | undefined;
 
-		do {
-			const resp = await this.client.send(
-				new ListObjectsV2Command({
-					Bucket: root.bucket,
-					Prefix: prefix || undefined,
-					Delimiter: delimiter,
-					ContinuationToken: continuationToken,
-				}),
-			);
-			for (const obj of resp.Contents ?? []) {
-				if (obj.Key) {
-					objects.push({
-						key: obj.Key,
-						size: obj.Size ?? 0,
-						lastModified: obj.LastModified ?? new Date(),
-					});
+		try {
+			do {
+				const remaining =
+					maxKeys !== undefined ? maxKeys - objects.length : undefined;
+				if (remaining !== undefined && remaining <= 0) break;
+
+				const resp = await this.client.send(
+					new ListObjectsV2Command({
+						Bucket: root.bucket,
+						Prefix: prefix || undefined,
+						Delimiter: delimiter,
+						ContinuationToken: continuationToken,
+						...(remaining !== undefined && {
+							MaxKeys: Math.min(1000, Math.max(1, remaining)),
+						}),
+					}),
+				);
+				for (const obj of resp.Contents ?? []) {
+					if (maxKeys !== undefined && objects.length >= maxKeys) break;
+					if (obj.Key) {
+						objects.push({
+							key: obj.Key,
+							size: obj.Size ?? 0,
+							lastModified: obj.LastModified ?? new Date(),
+						});
+					}
 				}
-			}
-			for (const cp of resp.CommonPrefixes ?? []) {
-				if (cp.Prefix) prefixes.push(cp.Prefix);
-			}
-			continuationToken = resp.NextContinuationToken;
-		} while (continuationToken);
+				for (const cp of resp.CommonPrefixes ?? []) {
+					if (cp.Prefix) prefixes.push(cp.Prefix);
+				}
+				if (maxKeys !== undefined && objects.length >= maxKeys) break;
+				continuationToken = resp.NextContinuationToken;
+			} while (continuationToken);
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, prefix || undefined);
+		}
 
 		return { objects, prefixes };
 	}
 
 	async createPrefix(root: ParsedRoot, prefix: string): Promise<void> {
 		const key = prefix.endsWith("/") ? prefix : `${prefix}/`;
-		await this.client.send(
-			new PutObjectCommand({
-				Bucket: root.bucket,
-				Key: key,
-				Body: Buffer.alloc(0),
-			}),
-		);
+		try {
+			await this.client.send(
+				new PutObjectCommand({
+					Bucket: root.bucket,
+					Key: key,
+					Body: Buffer.alloc(0),
+				}),
+			);
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, key);
+		}
 	}
 
 	async getPresignedUrl(
@@ -193,15 +232,19 @@ export class S3Provider implements StorageProvider {
 		key: string,
 		opts: { expiresIn: number; operation: "get" | "put" },
 	): Promise<string> {
-		// Dynamic import to avoid hard dependency for users who don't need presigning
-		const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
-		const command =
-			opts.operation === "put"
-				? new PutObjectCommand({ Bucket: root.bucket, Key: key })
-				: new GetObjectCommand({ Bucket: root.bucket, Key: key });
-		return getSignedUrl(this.client, command, {
-			expiresIn: opts.expiresIn,
-		});
+		try {
+			// Dynamic import to avoid hard dependency for users who don't need presigning
+			const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
+			const command =
+				opts.operation === "put"
+					? new PutObjectCommand({ Bucket: root.bucket, Key: key })
+					: new GetObjectCommand({ Bucket: root.bucket, Key: key });
+			return await getSignedUrl(this.client, command, {
+				expiresIn: opts.expiresIn,
+			});
+		} catch (err: unknown) {
+			mapS3Error(err, root.bucket, key);
+		}
 	}
 }
 

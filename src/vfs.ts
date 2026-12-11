@@ -7,7 +7,9 @@
 
 import { createHash } from "node:crypto";
 import type { CacheStore } from "./cache/interface.js";
+import { CloudError, CloudErrorCode } from "./errors.js";
 import { toCacheKey } from "./path-utils.js";
+import { inferContentType } from "./providers/content-type.js";
 import type {
 	ListResult,
 	ObjectInfo,
@@ -208,16 +210,24 @@ export class VirtualFS {
 
 		// Provider fallback
 		const buffer = await this.provider.getObject(root, key, range);
-		// Only cache full reads (not ranged)
-		if (!range) {
+		// Only cache full reads (not ranged) when caching is enabled
+		if (!range && !this.cache.isPassThrough) {
 			await this.cache.set(ck, buffer);
+			const contentType = await inferContentType(key, buffer);
+			const etag = createHash("sha256").update(buffer).digest("hex");
+			this.inodes.set(ck, {
+				size: buffer.length,
+				lastModified: new Date(),
+				contentType,
+				etag,
+			});
 		}
 		return buffer;
 	}
 
 	/**
 	 * Return stat (metadata) for an object.
-	 * Resolution order: inode overlay → cache content size → provider headObject.
+	 * Resolution order: inode overlay → cache content + headObject → provider headObject.
 	 */
 	async stat(root: ParsedRoot, key: string): Promise<VfsStat> {
 		const ck = toCacheKey(root, key);
@@ -226,14 +236,40 @@ export class VirtualFS {
 			throw new Error(`File not found: ${root.scheme}://${root.bucket}/${key}`);
 		}
 
-		// 1. Inode overlay (populated by put / copy)
+		// 1. Inode overlay (populated by put / copy / get)
 		const inode = this.inodes.get(ck);
 		if (inode) return inode;
 
-		// 2. Derive from cached content
+		// 2. Derive from cached content (query provider headObject when clean for authoritative metadata)
 		const cached = await this.cache.get(ck);
 		if (cached !== null) {
-			return { size: cached.length, lastModified: new Date() };
+			const etag = createHash("sha256").update(cached).digest("hex");
+			const contentType = await inferContentType(key, cached);
+			if (!this.cache.isDirty(ck)) {
+				try {
+					const info = await this.provider.headObject(root, key);
+					return {
+						size: cached.length,
+						lastModified: info.lastModified,
+						contentType: info.contentType ?? contentType,
+						etag: info.etag ?? etag,
+					};
+				} catch (err) {
+					const isNotFound =
+						(err instanceof CloudError &&
+							err.code === CloudErrorCode.OBJECT_NOT_FOUND) ||
+						(err instanceof Error && err.message.startsWith("File not found:"));
+					if (!isNotFound) {
+						throw err;
+					}
+				}
+			}
+			return {
+				size: cached.length,
+				lastModified: new Date(),
+				contentType,
+				etag,
+			};
 		}
 
 		// 3. Provider fallback
@@ -243,6 +279,7 @@ export class VirtualFS {
 			lastModified: info.lastModified,
 		};
 		if (info.contentType !== undefined) result.contentType = info.contentType;
+		if (info.etag !== undefined) result.etag = info.etag;
 		return result;
 	}
 
@@ -254,12 +291,14 @@ export class VirtualFS {
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
 		// 1. Provider listing (source of truth for objects not touched by VFS)
 		const providerResult = await this.provider.listObjects(
 			root,
 			prefix,
 			delimiter,
+			maxKeys,
 		);
 
 		// Build a mutable copy
@@ -315,11 +354,12 @@ export class VirtualFS {
 			}
 		}
 
-		// Also check all dirIndex entries whose dirKey starts with the requested prefix
-		// but differs (for nested VFS writes).
+		// Also check all dirIndex entries whose dirKey is nested under the requested prefix
+		// on a directory boundary (for nested VFS writes).
+		const dkBoundary = dk.endsWith("/") ? dk : `${dk}/`;
 		for (const [dKey, keys] of this.dirIndex) {
 			if (dKey === dk) continue;
-			if (!dKey.startsWith(dk)) continue;
+			if (!dKey.startsWith(dkBoundary)) continue;
 			for (const objKey of keys) {
 				const ck = toCacheKey(root, objKey);
 				if (this.tombstones.has(ck)) continue;
@@ -375,9 +415,15 @@ export class VirtualFS {
 	): Promise<void> {
 		const ck = toCacheKey(root, key);
 
-		// Store content in cache and schedule flush
-		await this.cache.set(ck, buffer);
-		this.cache.markDirty(ck, root, key);
+		// Write through directly in pass-through mode; otherwise cache + mark dirty
+		if (this.cache.isPassThrough) {
+			await this.provider.putObject(root, key, buffer);
+		} else if (this.cache.writeDirty) {
+			await this.cache.writeDirty(ck, root, key, buffer);
+		} else {
+			await this.cache.set(ck, buffer);
+			this.cache.markDirty(ck, root, key);
+		}
 
 		// Compute content-addressable etag
 		const etag = createHash("sha256").update(buffer).digest("hex");
@@ -400,6 +446,19 @@ export class VirtualFS {
 	}
 
 	/**
+	 * Invalidate cached content and VFS overlay state for a single key
+	 * (for example after an external mutation such as version restore).
+	 */
+	async invalidate(root: ParsedRoot, key: string): Promise<void> {
+		const ck = toCacheKey(root, key);
+		await this.cache.delete(ck);
+		this.inodes.delete(ck);
+		this.removeFromDirIndex(root, key);
+		this.tombstones.delete(ck);
+		await this.persistMetadata();
+	}
+
+	/**
 	 * Remove an object. Deletes from provider, tombstones in VFS.
 	 * Immediately invisible to stat, list, and get.
 	 */
@@ -417,7 +476,7 @@ export class VirtualFS {
 	}
 
 	/**
-	 * Copy an object. Same-bucket uses server-side copy; cross-bucket uses get+put.
+	 * Copy an object. Same-scheme and same-bucket uses server-side copy; cross-bucket uses get+put.
 	 * Destination inode and dirIndex are updated immediately.
 	 */
 	async copy(
@@ -426,13 +485,20 @@ export class VirtualFS {
 		dstRoot: ParsedRoot,
 		dstKey: string,
 	): Promise<void> {
-		if (srcRoot.bucket === dstRoot.bucket) {
+		if (
+			srcRoot.scheme === dstRoot.scheme &&
+			srcRoot.bucket === dstRoot.bucket
+		) {
+			const srcCk = toCacheKey(srcRoot, srcKey);
+			if (this.cache.isDirty(srcCk)) {
+				await this.cache.flush();
+			}
+
 			// Server-side copy
 			await this.provider.copyObject(srcRoot, srcKey, dstKey);
 			const dstCk = toCacheKey(dstRoot, dstKey);
 
 			// Derive dst inode from src inode or fetch from provider
-			const srcCk = toCacheKey(srcRoot, srcKey);
 			const srcInode = this.inodes.get(srcCk);
 			if (srcInode) {
 				this.inodes.set(dstCk, { ...srcInode, lastModified: new Date() });
@@ -442,13 +508,13 @@ export class VirtualFS {
 			await this.cache.delete(dstCk);
 			this.tombstones.delete(dstCk);
 			this.registerInDirIndex(dstRoot, dstKey);
+
+			await this.persistMetadata();
 		} else {
-			// Cross-bucket: download + put
+			// Cross-bucket or cross-scheme: download + put
 			const buffer = await this.get(srcRoot, srcKey);
 			await this.put(dstRoot, dstKey, buffer);
 		}
-
-		await this.persistMetadata();
 	}
 
 	/**
@@ -478,6 +544,7 @@ export class VirtualFS {
 	 * Uses well-known keys. Not marked dirty (metadata, not file content).
 	 */
 	private async persistMetadata(): Promise<void> {
+		if (this.cache.isPassThrough) return;
 		await Promise.all([
 			this.cache.set(
 				VFS_INODES_KEY,

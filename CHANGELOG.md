@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.1] — 2026-12-11
+
+### Security
+
+- **Path confinement & shell hardening** — Reject null bytes and backslashes before URI parsing and reject `..` underflow above whole-bucket roots in `normalizeKey()` (`src/path-utils.ts`). Replace raw string prefix matching with `resolveToolPath()` in MCP Resources (`src/resources/index.ts`), fix root-relative `/path` resolution and `cd` boundary/prefix handling in shell (`resolve.ts`, `cd.ts`), and block `__proto__`/`constructor`/`prototype` lookups in `jq` (`#28`, `#32`).
+- **Ordered middleware & audit accuracy** — Replace stacked `registerTool` monkey-patches in `src/server.ts` with unified `wrapToolHandler`/`wrapResourceHandler` adapters (`Scope -> Handler -> DLP -> Audit`), log `{ isError: true }` tool results as `success: false`, redact secrets in `args`/`error` when DLP is active, record `redactionCount` and `resource_read` events, and clone DLP `RegExp`s without mutating `lastIndex` (`#29`, `#30`).
+- **Bounded grep & AI-native I/O** — Reject nested-quantifier ReDoS patterns in `grep_file`/`grep_files`/shell `grep`, enforce `ctx.grepMaxObjects` (default `100`) and `DEFAULT_GREP_MAX_FILE_BYTES` (`5 MB`) ceilings, bound concurrent downloads to a pool of 8, and cap `get_file_schema`/`summarize_file` to 64 KB byte-range reads with UTF-8/line boundary trimming (`#30`, `#37`).
+- **Native Node.js HTTP & zero critical runtime advisories** — Replace `express` in `createNodeHttpTransport` with Node's built-in `node:http` and a bounded 10 MB JSON body parser (`413`/`400`), apply `finalize()` security headers on HTTP `400`/`404` responses, override `cross-spawn@^7.1.0` and `proxy-addr@^2.0.8` (`0` critical `bun audit --prod` advisories), and pin GitHub Actions to commit SHAs (`#30`, `#31`).
+
+### Fixed
+
+- **Silent data-loss & correctness bugs** — Treat `move_file` and shell `mv` self-moves as non-destructive no-ops; preserve literal `$` replacement tokens in `edit_file`; rewrite `applyUnifiedDiff` in `patch_file` for interleaved context lines and empty-file inserts (`@@ -0,0 +1,N @@`) with bounds checks; invalidate VFS cache in `restore_version`; fix `VirtualFS.copy` scheme matching and dirty-source flush, `VirtualFS.list` sibling prefix boundary, and `VirtualFS.stat` cache-hit ETag/headObject fallback; escape SQLite `LIKE` wildcards; URL-encode S3 `CopySource` segments; parse `.tsv` and `.jsonl` properly in `ai-native.ts`; and synthesize intermediate directories in `find -type d` (`#33`).
+- **Cache durability** — Retain failed `dirtyMap` entries across `MemoryStore`, `FilesystemStore`, and `RedisStore` `doFlush()` with structured JSON stderr errors; protect dirty entries from TTL eviction (`writeDirty` using TTL-less `SET` + post-upload `EXPIRE` in Redis); reduce `PassThroughCache` to a stateless no-op so `VirtualFS.put()` awaits provider writes directly without leaking metadata buffers (`#33`).
+- **Node.js ESM & provider coverage** — Replace `require()` in `FileAuditSink` (ESM `WriteStream` + `close()`) and `AzureProvider` (`createRequire`), replace `import.meta.dirname` with `fileURLToPath`, read server version from `package.json` at runtime, wrap all S3/Azure/GCS methods with error mappers, add `maxKeys` and `close()` on providers, consolidate CLI bootstrap/seed logic, validate numeric CLI flags, and run all unit tests in `bun run test` (`#34`, `#35`).
+
+### Added
+
+- Export DLP helpers (`DlpPattern`, `DEFAULT_DLP_PATTERNS`, `sanitizeContent`, `applyDlpWrapper`) and scope helpers (`getToolsForScopes`, `shouldRegisterTool`) in `src/lib.ts`.
+
 ## [0.7.0] — 2026-05-18
 
 ### Added

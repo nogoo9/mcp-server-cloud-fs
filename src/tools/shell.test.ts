@@ -6,12 +6,15 @@ import type { ParsedRoot } from "../providers/interface.js";
 import { makeCache, makeProvider, makeVfs } from "./__test-helpers.js";
 // Commands
 import { cat } from "./shell/commands/cat.js";
+import { cd } from "./shell/commands/cd.js";
 import { cp } from "./shell/commands/cp.js";
 import { diff } from "./shell/commands/diff.js";
 import { echo } from "./shell/commands/echo.js";
+import { find } from "./shell/commands/find.js";
 import { grep } from "./shell/commands/grep.js";
 import { head } from "./shell/commands/head.js";
 import { jq } from "./shell/commands/jq.js";
+import { ls } from "./shell/commands/ls.js";
 import { mkdir } from "./shell/commands/mkdir.js";
 import { mv } from "./shell/commands/mv.js";
 import { rm } from "./shell/commands/rm.js";
@@ -20,7 +23,7 @@ import { tail } from "./shell/commands/tail.js";
 import { touch } from "./shell/commands/touch.js";
 import { wc } from "./shell/commands/wc.js";
 // Integration
-import { executeShell } from "./shell/index.js";
+import { executeShell, resolveShellPath } from "./shell/index.js";
 import { parseCommand, parseCommandList, tokenize } from "./shell/parser.js";
 import type { ShellContext } from "./shell/types.js";
 
@@ -591,5 +594,228 @@ describe("executeShell — command list operators", () => {
 			ctx,
 		);
 		expect(result).toBe("foo\nfound");
+	});
+});
+
+describe("resolveShellPath & cd security", () => {
+	const prefixedRoot: ParsedRoot = {
+		scheme: "s3",
+		bucket: "test-bucket",
+		prefix: "team-a",
+		uri: "s3://test-bucket/team-a",
+	};
+
+	test("leading / resolves root-relative even when cwd is non-empty", () => {
+		const resolved = resolveShellPath(
+			[prefixedRoot],
+			"/sub/file.txt",
+			"deep/dir",
+		);
+		expect(resolved.key).toBe("team-a/sub/file.txt");
+	});
+
+	test("cd .. clamps at root cwd and strips root.prefix on valid navigation", async () => {
+		const provider = makeProvider({
+			listObjects: mock(async (_r, prefix) => ({
+				objects: [
+					{
+						key: `${prefix}item.txt`,
+						size: 4,
+						lastModified: new Date("2025-01-01"),
+					},
+				],
+				prefixes: [],
+			})),
+		});
+		const ctx: ShellContext = {
+			vfs: makeVfs(provider, makeCache()),
+			roots: [prefixedRoot],
+			cwd: "",
+		};
+
+		await cd([".."], ctx, null);
+		expect(ctx.cwd).toBe("");
+
+		await cd(["nested/sub"], ctx, null);
+		expect(ctx.cwd).toBe("nested/sub");
+
+		await cd([".."], ctx, null);
+		expect(ctx.cwd).toBe("nested");
+
+		await cd(["/other"], ctx, null);
+		expect(ctx.cwd).toBe("other");
+
+		await cd([".."], ctx, null);
+		expect(ctx.cwd).toBe("");
+	});
+
+	test("cd rejects traversal outside prefixed root and cross-root URIs", async () => {
+		const otherRoot: ParsedRoot = {
+			scheme: "s3",
+			bucket: "other-bucket",
+			prefix: "",
+			uri: "s3://other-bucket",
+		};
+		const ctx: ShellContext = {
+			vfs: makeVfs(makeProvider(), makeCache()),
+			roots: [prefixedRoot, otherRoot],
+			cwd: "nested",
+		};
+
+		await expect(cd(["../.."], ctx, null)).rejects.toThrow("Access denied");
+		await expect(cd(["s3://other-bucket/dir"], ctx, null)).rejects.toThrow(
+			"cd: cannot switch outside primary root",
+		);
+	});
+});
+
+describe("jq prototype hardening", () => {
+	test("rejects __proto__, constructor, and prototype lookups", async () => {
+		const ctx = makeCtx();
+		await expect(jq([".__proto__"], ctx, '{"a":1}')).rejects.toThrow(
+			"forbidden property access",
+		);
+		await expect(jq([".constructor"], ctx, '{"a":1}')).rejects.toThrow(
+			"forbidden property access",
+		);
+		await expect(jq([".prototype"], ctx, '{"a":1}')).rejects.toThrow(
+			"forbidden property access",
+		);
+	});
+
+	test("ignores inherited Object.prototype properties like toString", async () => {
+		const ctx = makeCtx();
+		expect(await jq([".toString"], ctx, '{"a":1}')).toBe("");
+	});
+});
+
+describe("find -type d, ls parity, mv self-move, grep hardening", () => {
+	test("find -type d discovers intermediate directories from flat keys", async () => {
+		const provider = makeProvider({
+			listObjects: mock(async () => ({
+				objects: [
+					{ key: "src/app/index.ts", size: 10, lastModified: new Date() },
+					{ key: "src/lib/util.ts", size: 20, lastModified: new Date() },
+					{ key: "empty/", size: 0, lastModified: new Date() },
+				],
+				prefixes: [],
+			})),
+		});
+		const ctx: ShellContext = {
+			vfs: makeVfs(provider, makeCache()),
+			roots: [ROOT],
+		};
+
+		const allDirs = await find(["-type", "d"], ctx, null);
+		expect(allDirs.split("\n")).toEqual([
+			"empty/",
+			"src/",
+			"src/app/",
+			"src/lib/",
+		]);
+
+		const filtered = await find(["-type", "d", "-name", "app"], ctx, null);
+		expect(filtered).toBe("src/app/");
+	});
+
+	test("ls default cwd matches explicit root path output", async () => {
+		const provider = makeProvider({
+			listObjects: mock(async () => ({
+				objects: [
+					{
+						key: "readme.md",
+						size: 12,
+						lastModified: new Date("2025-01-01T00:00:00Z"),
+					},
+				],
+				prefixes: ["docs/"],
+			})),
+		});
+		const ctx: ShellContext = {
+			vfs: makeVfs(provider, makeCache()),
+			roots: [ROOT],
+		};
+		expect(await ls([], ctx, null)).toBe("docs/\nreadme.md");
+		expect(await ls(["s3://test-bucket"], ctx, null)).toBe("docs/\nreadme.md");
+		expect(await ls(["-l"], ctx, null)).toBe(await ls(["-l", "/"], ctx, null));
+	});
+
+	test("mv self-move returns no-op without removing source object", async () => {
+		const vfs = makeVfs(makeProvider(), makeCache());
+		await vfs.put(ROOT, "keep.txt", Buffer.from("important"));
+		const ctx: ShellContext = { vfs, roots: [ROOT], enableDelete: true };
+
+		const msg = await mv(
+			["s3://test-bucket/keep.txt", "s3://test-bucket/keep.txt"],
+			ctx,
+			null,
+		);
+		expect(msg).toBe("Source and destination are identical; no changes made");
+		expect((await vfs.get(ROOT, "keep.txt")).toString()).toBe("important");
+
+		const failProvider = makeProvider({
+			headObject: mock(async () => {
+				throw new Error("File not found: s3://test-bucket/missing.txt");
+			}),
+		});
+		await expect(
+			mv(
+				["s3://test-bucket/missing.txt", "s3://test-bucket/missing.txt"],
+				{
+					vfs: makeVfs(failProvider, makeCache()),
+					roots: [ROOT],
+					enableDelete: true,
+				},
+				null,
+			),
+		).rejects.toThrow("File not found");
+	});
+
+	test("grep rejects ReDoS patterns and skips oversized files with summary line", async () => {
+		const ctx = makeCtx();
+		await expect(
+			grep(["(a+)+", "s3://test-bucket/f"], ctx, null),
+		).rejects.toThrow("Invalid or unsafe regex pattern");
+
+		const provider = makeProvider({
+			listObjects: mock(async () => ({
+				objects: [
+					{ key: "small.txt", size: 100, lastModified: new Date() },
+					{ key: "huge.bin", size: 6 * 1024 * 1024, lastModified: new Date() },
+				],
+				prefixes: [],
+			})),
+			getObject: mock(async (_r, key) =>
+				key === "small.txt"
+					? Buffer.from("needle here")
+					: Buffer.from("needle"),
+			),
+			headObject: mock(async (_r, key) => ({
+				key,
+				size: key === "huge.bin" ? 6 * 1024 * 1024 : 11,
+				lastModified: new Date(),
+			})),
+		});
+		const grepCtx: ShellContext = {
+			vfs: makeVfs(provider, makeCache()),
+			roots: [ROOT],
+		};
+
+		const recOut = await grep(
+			["-r", "needle", "s3://test-bucket"],
+			grepCtx,
+			null,
+		);
+		expect(recOut).toBe(
+			"s3://test-bucket/small.txt:needle here\n[skipped 1 files > 5 MB]",
+		);
+		expect(provider.getObject).toHaveBeenCalledTimes(1);
+
+		const singleOut = await grep(
+			["needle", "s3://test-bucket/huge.bin"],
+			grepCtx,
+			null,
+		);
+		expect(singleOut).toBe("[skipped 1 files > 5 MB]");
 	});
 });

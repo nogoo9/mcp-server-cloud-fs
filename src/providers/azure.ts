@@ -1,5 +1,6 @@
 // src/providers/azure.ts
 
+import { createRequire } from "node:module";
 import {
 	BlobServiceClient,
 	type BlockBlobUploadOptions,
@@ -55,8 +56,9 @@ export class AzureProvider implements StorageProvider {
 			// biome-ignore lint/suspicious/noExplicitAny: dynamic optional dependency
 			let DefaultAzureCredential: any;
 			try {
+				const requireFromHere = createRequire(import.meta.url);
 				// biome-ignore lint/suspicious/noExplicitAny: dynamic optional dependency
-				DefaultAzureCredential = (require("@azure/identity") as any)
+				DefaultAzureCredential = (requireFromHere("@azure/identity") as any)
 					.DefaultAzureCredential;
 			} catch {
 				throw new Error(
@@ -78,7 +80,11 @@ export class AzureProvider implements StorageProvider {
 	}
 
 	async ensureContainer(containerName: string): Promise<void> {
-		await this.client.getContainerClient(containerName).createIfNotExists();
+		try {
+			await this.client.getContainerClient(containerName).createIfNotExists();
+		} catch (err: unknown) {
+			mapAzureError(err, containerName);
+		}
 	}
 
 	async getObject(
@@ -113,19 +119,27 @@ export class AzureProvider implements StorageProvider {
 		const blobClient = this.client
 			.getContainerClient(root.bucket)
 			.getBlockBlobClient(key);
-		await blobClient.upload(content, content.length, {
-			...this.defaultUploadOptions,
-			blobHTTPHeaders: {
-				blobContentType: await inferContentType(key, content),
-			},
-		});
+		try {
+			await blobClient.upload(content, content.length, {
+				...this.defaultUploadOptions,
+				blobHTTPHeaders: {
+					blobContentType: await inferContentType(key, content),
+				},
+			});
+		} catch (err: unknown) {
+			mapAzureError(err, root.bucket, key);
+		}
 	}
 
 	async deleteObject(root: ParsedRoot, key: string): Promise<void> {
-		await this.client
-			.getContainerClient(root.bucket)
-			.getBlobClient(key)
-			.delete();
+		try {
+			await this.client
+				.getContainerClient(root.bucket)
+				.getBlobClient(key)
+				.delete();
+		} catch (err: unknown) {
+			mapAzureError(err, root.bucket, key);
+		}
 	}
 
 	async copyObject(
@@ -139,41 +153,67 @@ export class AzureProvider implements StorageProvider {
 		const dstClient = this.client
 			.getContainerClient(root.bucket)
 			.getBlobClient(dstKey);
-		const op = await dstClient.beginCopyFromURL(srcUrl);
-		await op.pollUntilDone();
+		try {
+			const op = await dstClient.beginCopyFromURL(srcUrl);
+			await op.pollUntilDone();
+		} catch (err: unknown) {
+			mapAzureError(err, root.bucket, srcKey);
+		}
 	}
 
 	async headObject(root: ParsedRoot, key: string): Promise<ObjectInfo> {
-		const props = await this.client
-			.getContainerClient(root.bucket)
-			.getBlobClient(key)
-			.getProperties();
-		return {
-			key,
-			size: props.contentLength ?? 0,
-			lastModified: props.lastModified ?? new Date(),
-			...(props.contentType !== undefined && {
-				contentType: props.contentType,
-			}),
-		};
+		try {
+			const props = await this.client
+				.getContainerClient(root.bucket)
+				.getBlobClient(key)
+				.getProperties();
+			return {
+				key,
+				size: props.contentLength ?? 0,
+				lastModified: props.lastModified ?? new Date(),
+				...(props.contentType !== undefined && {
+					contentType: props.contentType,
+				}),
+				...(props.etag !== undefined && { etag: props.etag }),
+			};
+		} catch (err: unknown) {
+			mapAzureError(err, root.bucket, key);
+		}
 	}
 
 	async listObjects(
 		root: ParsedRoot,
 		prefix: string,
 		delimiter?: string,
+		maxKeys?: number,
 	): Promise<ListResult> {
 		const containerClient = this.client.getContainerClient(root.bucket);
 		const objects: ObjectInfo[] = [];
 		const prefixes: string[] = [];
 
-		if (delimiter) {
-			for await (const item of containerClient.listBlobsByHierarchy(delimiter, {
-				prefix,
-			})) {
-				if (item.kind === "prefix") {
-					prefixes.push(item.name);
-				} else {
+		try {
+			if (delimiter) {
+				for await (const item of containerClient.listBlobsByHierarchy(
+					delimiter,
+					{ prefix },
+				)) {
+					if (item.kind === "prefix") {
+						prefixes.push(item.name);
+					} else {
+						if (maxKeys !== undefined && objects.length >= maxKeys) break;
+						objects.push({
+							key: item.name,
+							size: item.properties.contentLength ?? 0,
+							lastModified: item.properties.lastModified ?? new Date(),
+							...(item.properties.contentType !== undefined && {
+								contentType: item.properties.contentType,
+							}),
+						});
+					}
+				}
+			} else {
+				for await (const item of containerClient.listBlobsFlat({ prefix })) {
+					if (maxKeys !== undefined && objects.length >= maxKeys) break;
 					objects.push({
 						key: item.name,
 						size: item.properties.contentLength ?? 0,
@@ -184,17 +224,8 @@ export class AzureProvider implements StorageProvider {
 					});
 				}
 			}
-		} else {
-			for await (const item of containerClient.listBlobsFlat({ prefix })) {
-				objects.push({
-					key: item.name,
-					size: item.properties.contentLength ?? 0,
-					lastModified: item.properties.lastModified ?? new Date(),
-					...(item.properties.contentType !== undefined && {
-						contentType: item.properties.contentType,
-					}),
-				});
-			}
+		} catch (err: unknown) {
+			mapAzureError(err, root.bucket, prefix || undefined);
 		}
 
 		return { objects, prefixes };

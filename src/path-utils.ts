@@ -22,11 +22,22 @@ export function parseUri(uri: string): ParsedRoot {
 	return { scheme, bucket, prefix, uri };
 }
 
-/** Collapses `.` and `..` segments; removes empty segments from double slashes. */
+/** Reject null bytes and backslashes before normalization or URI parsing. */
+function assertValidRawPath(input: string): void {
+	if (input.includes("\0") || input.includes("\\")) {
+		throw new Error("Access denied: path contains invalid characters");
+	}
+}
+
+/** Collapses `.` and `..` segments; rejects empty-stack `..` underflow. */
 function normalizeKey(key: string): string {
+	assertValidRawPath(key);
 	const stack: string[] = [];
 	for (const part of key.split("/")) {
 		if (part === "..") {
+			if (stack.length === 0) {
+				throw new Error("Access denied: path is outside allowed roots");
+			}
 			stack.pop();
 		} else if (part !== "" && part !== ".") {
 			stack.push(part);
@@ -72,6 +83,8 @@ export function resolveToolPath(
 	allowedRoots: ParsedRoot[],
 	toolPath: string,
 ): { root: ParsedRoot; key: string } {
+	assertValidRawPath(toolPath);
+
 	// ── Relative path: no scheme prefix ────────────────────────────────────
 	if (!isAbsoluteUri(toolPath)) {
 		if (allowedRoots.length === 0) {

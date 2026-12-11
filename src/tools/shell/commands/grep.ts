@@ -1,5 +1,9 @@
 // src/tools/shell/commands/grep.ts
 
+import {
+	DEFAULT_GREP_MAX_FILE_BYTES,
+	validateRegexPattern,
+} from "../../extended.js";
 import { resolveShellPath } from "../resolve.js";
 import type { ShellCommandHandler } from "../types.js";
 
@@ -36,8 +40,11 @@ export const grep: ShellCommandHandler = async (args, ctx, stdin) => {
 	}
 
 	const pattern = positional[0]!;
+	validateRegexPattern(pattern);
 	const flags = caseInsensitive ? "i" : "";
 	const re = new RegExp(pattern, flags);
+	const maxFileBytes = ctx.grepMaxFileBytes ?? DEFAULT_GREP_MAX_FILE_BYTES;
+	const limitMb = Math.max(1, Math.round(maxFileBytes / (1024 * 1024)));
 
 	// No file path — read from stdin
 	if (positional.length === 1) {
@@ -51,13 +58,25 @@ export const grep: ShellCommandHandler = async (args, ctx, stdin) => {
 	const { root, key } = resolveShellPath(ctx.roots, path, ctx.cwd);
 
 	if (recursive) {
-		// Recursive: list all objects under prefix and grep each
+		// Recursive: list objects under prefix and grep each within byte/object ceilings
 		const prefix = key ? `${key}/` : "";
-		const { objects } = await ctx.vfs.list(root, prefix);
+		const maxKeys =
+			ctx.grepMaxObjects !== undefined ? ctx.grepMaxObjects * 2 : undefined;
+		const { objects } = await ctx.vfs.list(root, prefix, undefined, maxKeys);
 		const results: string[] = [];
+		let skippedOversized = 0;
+		let scanned = 0;
 
 		for (const obj of objects) {
 			if (obj.key.endsWith("/")) continue;
+			if (ctx.grepMaxObjects !== undefined && scanned >= ctx.grepMaxObjects) {
+				break;
+			}
+			scanned++;
+			if (obj.size > maxFileBytes) {
+				skippedOversized++;
+				continue;
+			}
 			try {
 				const buf = await ctx.vfs.get(root, obj.key);
 				const uri = `${root.scheme}://${root.bucket}/${obj.key}`;
@@ -68,10 +87,17 @@ export const grep: ShellCommandHandler = async (args, ctx, stdin) => {
 				// skip unreadable files
 			}
 		}
+		if (skippedOversized > 0) {
+			results.push(`[skipped ${skippedOversized} files > ${limitMb} MB]`);
+		}
 		return results.join("\n");
 	}
 
 	// Single file
+	const st = await ctx.vfs.stat(root, key);
+	if (st.size > maxFileBytes) {
+		return `[skipped 1 files > ${limitMb} MB]`;
+	}
 	const buf = await ctx.vfs.get(root, key);
 	return grepText(buf.toString("utf8"), re, showLineNumbers, countOnly, null);
 };

@@ -47,6 +47,23 @@ describe("MultiProvider", () => {
 
 		const listing = await multi.listObjects(root, "");
 		expect(listing.objects).toHaveLength(2);
+
+		const limited = await multi.listObjects(root, "", undefined, 1);
+		expect(limited.objects).toHaveLength(1);
+	});
+
+	it("closes child providers when close() is called", async () => {
+		let closed = false;
+		const provider = new MemoryProvider();
+		const stub = Object.assign(provider, {
+			close: async () => {
+				closed = true;
+			},
+		});
+		const multi = new MultiProvider();
+		multi.register("mem", stub);
+		await multi.close();
+		expect(closed).toBe(true);
 	});
 
 	it("delegates headObject to correct provider", async () => {

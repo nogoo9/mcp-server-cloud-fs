@@ -1,5 +1,6 @@
 // src/tools/shell/commands/ls.ts
 
+import type { ObjectInfo } from "../../../providers/interface.js";
 import { resolveShellPath } from "../resolve.js";
 import type { ShellCommandHandler } from "../types.js";
 
@@ -10,6 +11,42 @@ import type { ShellCommandHandler } from "../types.js";
 function stripPrefix(key: string, prefix: string): string {
 	if (prefix && key.startsWith(prefix)) return key.slice(prefix.length);
 	return key;
+}
+
+function formatListing(
+	objects: ObjectInfo[],
+	prefixes: string[],
+	listPrefix: string,
+	longFormat: boolean,
+): string[] {
+	const lines: string[] = [];
+	if (longFormat) {
+		for (const p of prefixes) {
+			const name = stripPrefix(p.replace(/\/$/, ""), listPrefix);
+			lines.push(
+				`d---------  -  -  -            0  -                 ${name}/`,
+			);
+		}
+		for (const obj of objects) {
+			if (obj.key.endsWith("/")) continue;
+			const name = stripPrefix(obj.key, listPrefix);
+			const modified = obj.lastModified
+				.toISOString()
+				.slice(0, 16)
+				.replace("T", " ");
+			const size = String(obj.size).padStart(13);
+			lines.push(`----------  -  -  - ${size}  ${modified}  ${name}`);
+		}
+	} else {
+		for (const p of prefixes) {
+			lines.push(`${stripPrefix(p.replace(/\/$/, ""), listPrefix)}/`);
+		}
+		for (const obj of objects) {
+			if (obj.key.endsWith("/")) continue;
+			lines.push(stripPrefix(obj.key, listPrefix));
+		}
+	}
+	return lines;
 }
 
 /**
@@ -38,89 +75,35 @@ export const ls: ShellCommandHandler = async (args, ctx, _stdin) => {
 		}
 	}
 
-	// Default to listing the current working directory
-	if (paths.length === 0) {
-		const root = ctx.roots[0]!;
-		const cwd = ctx.cwd ?? "";
-		const baseParts = [root.prefix, cwd].filter(Boolean).join("/");
-		const prefix = baseParts ? `${baseParts}/` : "";
-		const { objects, prefixes } = await ctx.vfs.list(
-			root,
-			prefix,
-			recursive ? undefined : "/",
-		);
-		const lines: string[] = [];
-		if (longFormat) {
-			for (const p of prefixes) {
-				const name = stripPrefix(p.replace(/\/$/, ""), prefix);
-				lines.push(
-					`d---------  -  -  -            0  -                 ${name}/`,
-				);
-			}
-			for (const obj of objects) {
-				if (obj.key.endsWith("/")) continue;
-				const name = stripPrefix(obj.key, prefix);
-				const modified = obj.lastModified
-					.toISOString()
-					.slice(0, 16)
-					.replace("T", " ");
-				const size = String(obj.size).padStart(13);
-				lines.push(`----------  -  -  - ${size}  ${modified}  ${name}`);
-			}
-		} else {
-			for (const p of prefixes) {
-				lines.push(`${stripPrefix(p.replace(/\/$/, ""), prefix)}/`);
-			}
-			for (const obj of objects) {
-				if (obj.key.endsWith("/")) continue;
-				lines.push(stripPrefix(obj.key, prefix));
-			}
-		}
-		return lines.join("\n");
-	}
-
 	const output: string[] = [];
+	const delimiter = recursive ? undefined : "/";
+	const targets: Array<string | null> = paths.length > 0 ? paths : [null];
 
-	for (const path of paths) {
-		const { root, key } = resolveShellPath(ctx.roots, path, ctx.cwd);
-		const listPrefix = key ? `${key}/` : "";
-		const delimiter = recursive ? undefined : "/";
+	for (const target of targets) {
+		let root = ctx.roots[0]!;
+		let listPrefix: string;
+
+		if (target === null) {
+			const cwd = ctx.cwd ?? "";
+			const baseParts = [root.prefix, cwd].filter(Boolean).join("/");
+			listPrefix = baseParts ? `${baseParts}/` : "";
+		} else {
+			const resolved = resolveShellPath(ctx.roots, target, ctx.cwd);
+			root = resolved.root;
+			listPrefix = resolved.key ? `${resolved.key}/` : "";
+		}
+
 		const { objects, prefixes } = await ctx.vfs.list(
 			root,
 			listPrefix,
 			delimiter,
 		);
 
-		if (paths.length > 1) {
-			output.push(`${path}:`);
+		if (paths.length > 1 && target !== null) {
+			output.push(`${target}:`);
 		}
 
-		if (longFormat) {
-			for (const p of prefixes) {
-				const name = stripPrefix(p.replace(/\/$/, ""), listPrefix);
-				output.push(
-					`d---------  -  -  -            0  -                 ${name}/`,
-				);
-			}
-			for (const obj of objects) {
-				if (obj.key.endsWith("/")) continue;
-				const name = stripPrefix(obj.key, listPrefix);
-				const modified = obj.lastModified
-					.toISOString()
-					.slice(0, 16)
-					.replace("T", " ");
-				const size = String(obj.size).padStart(13);
-				output.push(`----------  -  -  - ${size}  ${modified}  ${name}`);
-			}
-		} else {
-			for (const p of prefixes) {
-				output.push(`${stripPrefix(p.replace(/\/$/, ""), listPrefix)}/`);
-			}
-			for (const obj of objects) {
-				if (obj.key.endsWith("/")) continue;
-				output.push(stripPrefix(obj.key, listPrefix));
-			}
-		}
+		output.push(...formatListing(objects, prefixes, listPrefix, longFormat));
 	}
 
 	return output.join("\n");

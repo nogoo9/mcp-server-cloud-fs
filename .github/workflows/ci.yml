@@ -10,7 +10,7 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -19,11 +19,20 @@ jobs:
       - name: Install dependencies
         run: bun install
 
+      - name: Security audit (runtime dependencies)
+        run: bun audit --prod --audit-level=critical
+
       - name: Lint
         run: bun run lint
 
       - name: Type check
         run: bun run typecheck
+
+      - name: Build
+        run: bun run build && bun run build:app
+
+      - name: Unit tests
+        run: bun run test
 
       - name: Unit tests with coverage
         run: bun test --coverage --coverage-reporter=lcov --coverage-dir=coverage
@@ -31,29 +40,32 @@ jobs:
       - name: HTTP E2E tests (no infra needed)
         run: bun run test:e2e:http
 
+      - name: Build docs
+        run: bun run docs:build
+
       - name: Upload coverage to Coveralls
         uses: coverallsapp/github-action@5cbfd81b66ca5d10c19b062c04de0199c215fb6e # v2.3.7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           file: coverage/lcov.info
 
-      - name: Build
-        run: bun run build
-
   e2e:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: .prototools
 
       - name: Install dependencies
         run: bun install
 
+      - name: Build
+        run: bun run build
+
       - name: Start infrastructure
-        run: bun run infra:up
+        run: docker compose -f infra/docker-compose.yml up -d minio minio-init redis
 
       - name: Wait for services
         run: |

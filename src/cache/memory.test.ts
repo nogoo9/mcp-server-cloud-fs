@@ -105,7 +105,7 @@ describe("MemoryStore.flush", () => {
 		expect(store.dirtyEntries()).toHaveLength(0);
 	});
 
-	it("does not call provider for TTL-evicted entries", async () => {
+	it("retains dirty entries past clean TTL until flushed", async () => {
 		const provider = makeProvider();
 		const store = new MemoryStore(provider, {
 			ttlMs: 10,
@@ -113,9 +113,85 @@ describe("MemoryStore.flush", () => {
 		});
 		await store.set(KEY_A, Buffer.from("data"));
 		store.markDirty(KEY_A, mockRoot, "a.txt");
-		await Bun.sleep(20);
+		await Bun.sleep(25);
+		expect((await store.get(KEY_A))?.toString()).toBe("data");
 		await store.flush();
-		expect(provider.putObject).not.toHaveBeenCalled();
+		expect(provider.putObject).toHaveBeenCalledTimes(1);
+		expect(provider.putObject).toHaveBeenCalledWith(
+			mockRoot,
+			"a.txt",
+			Buffer.from("data"),
+		);
+		expect(store.isDirty(KEY_A)).toBe(false);
+	});
+
+	it("retains failed entries on flush, logs structured error, and retries cleanly", async () => {
+		let failA = true;
+		const provider = makeProvider();
+		provider.putObject = mock(async (_root, key) => {
+			if (key === "a.txt" && failA) {
+				throw new Error("transient failure");
+			}
+		});
+		const store = new MemoryStore(provider, {
+			ttlMs: 60_000,
+			syncDebounceMs: 100_000,
+		});
+		await store.set(KEY_A, Buffer.from("a"));
+		await store.set(KEY_B, Buffer.from("b"));
+		store.markDirty(KEY_A, mockRoot, "a.txt");
+		store.markDirty(KEY_B, mockRoot, "b.txt");
+
+		const errSpy = mock((_msg?: unknown) => {});
+		const origErr = console.error;
+		console.error = errSpy;
+		try {
+			await expect(store.flush()).rejects.toThrow("Failed to flush 1");
+		} finally {
+			console.error = origErr;
+		}
+
+		expect(store.isDirty(KEY_A)).toBe(true);
+		expect(store.isDirty(KEY_B)).toBe(false);
+		expect(errSpy).toHaveBeenCalledTimes(1);
+		const logged = JSON.parse(String(errSpy.mock.calls[0]?.[0])) as Record<
+			string,
+			unknown
+		>;
+		expect(logged.event).toBe("cache_flush_error");
+		expect(logged.store).toBe("memory");
+		expect(logged.cacheKey).toBe(KEY_A);
+		expect(logged.error).toBe("transient failure");
+
+		failA = false;
+		await store.flush();
+		expect(store.isDirty(KEY_A)).toBe(false);
+	});
+
+	it("does not drop dirty entry when debounce flush fails", async () => {
+		const provider = makeProvider();
+		provider.putObject = mock(async () => {
+			throw new Error("debounce network outage");
+		});
+		const store = new MemoryStore(provider, {
+			ttlMs: 60_000,
+			syncDebounceMs: 20,
+		});
+		await store.set(KEY_A, Buffer.from("v1"));
+		store.markDirty(KEY_A, mockRoot, "a.txt");
+
+		const errSpy = mock(() => {});
+		const origErr = console.error;
+		console.error = errSpy;
+		try {
+			await Bun.sleep(50);
+		} finally {
+			console.error = origErr;
+		}
+
+		expect(store.isDirty(KEY_A)).toBe(true);
+		expect(errSpy).toHaveBeenCalledTimes(1);
+		store.dispose();
 	});
 });
 

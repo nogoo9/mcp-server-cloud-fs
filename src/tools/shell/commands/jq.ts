@@ -52,6 +52,8 @@ export const jq: ShellCommandHandler = async (args, ctx, stdin) => {
 	return JSON.stringify(result, null, 2);
 };
 
+const BLOCKED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 // biome-ignore lint/suspicious/noExplicitAny: JSON values are inherently untyped
 function evaluateFilter(data: any, filter: string): any {
 	if (filter === "." || filter === "" || filter === "'.'" || filter === '"') {
@@ -75,8 +77,15 @@ function evaluateFilter(data: any, filter: string): any {
 
 			// Check if sub is a numeric index
 			if (/^\d+$/.test(sub)) {
+				if (!Array.isArray(current)) return undefined;
 				current = current[Number.parseInt(sub, 10)];
 			} else {
+				if (BLOCKED_KEYS.has(sub)) {
+					throw new Error(`jq: forbidden property access: ${sub}`);
+				}
+				if (typeof current !== "object" || !Object.hasOwn(current, sub)) {
+					return undefined;
+				}
 				current = current[sub];
 			}
 		}

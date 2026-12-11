@@ -3,19 +3,15 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import {
+	err,
+	ok,
+	type TextContent,
+	type ToolContext,
+	type ToolResult,
+} from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
-type TextContent = { type: "text"; text: string };
-type ImageContent = { type: "image"; data: string; mimeType: string };
-type ToolResult = {
-	content: (TextContent | ImageContent)[];
-	isError?: boolean;
-};
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
 
 async function readWithVfs(
 	path: string,
@@ -72,12 +68,9 @@ export async function handleReadTextFile(
 				],
 			};
 		}
-		return { content: [{ type: "text", text: text + etagSuffix }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(text + etagSuffix);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -91,11 +84,8 @@ export async function handleReadMediaFile(
 		return {
 			content: [{ type: "image", data: buffer.toString("base64"), mimeType }],
 		};
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 
@@ -171,12 +161,9 @@ export async function handleReadFileChunk(
 				: buffer.toString("utf8");
 
 		const header = `Bytes ${startByte}–${endByte} of ${totalSize} total (${buffer.length} bytes returned):\n\n`;
-		return { content: [{ type: "text", text: header + encoded }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(header + encoded);
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 

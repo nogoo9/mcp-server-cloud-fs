@@ -1,9 +1,16 @@
 // src/server.ts
 
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { shouldRegisterTool } from "./auth/scopes.js";
+import { SCOPES, shouldRegisterTool } from "./auth/scopes.js";
 import type { AuditLogger } from "./middleware/audit.js";
-import { applyDlpWrapper, type DlpPattern } from "./middleware/dlp.js";
+import {
+	DEFAULT_DLP_PATTERNS,
+	type DlpPattern,
+	sanitizeContent,
+} from "./middleware/dlp.js";
 import type { ParsedRoot, StorageProvider } from "./providers/interface.js";
 import { registerResources } from "./resources/index.js";
 import { registerAiNativeTools } from "./tools/ai-native.js";
@@ -38,6 +45,8 @@ export interface ServerContext {
 	enableDelete?: boolean;
 	/** Maximum number of objects grep_files will scan per call. Default: 1000. */
 	grepMaxObjects?: number;
+	/** Maximum per-file byte size for grep_file / grep_files / shell grep. Default: 5 MB. */
+	grepMaxFileBytes?: number;
 	/** Enable the shell tool. Default: false. */
 	enableShell?: boolean;
 	/** Optional audit logger for tool invocation transparency. */
@@ -52,6 +61,153 @@ export interface ServerContext {
 	enableDlp?: boolean;
 	/** Custom DLP patterns. When omitted, uses built-in defaults. */
 	dlpPatterns?: DlpPattern[];
+}
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+
+function readPackageVersion(): string {
+	for (const candidate of [
+		resolve(MODULE_DIR, "..", "package.json"),
+		resolve(MODULE_DIR, "package.json"),
+	]) {
+		try {
+			const raw = readFileSync(candidate, "utf8");
+			const parsed = JSON.parse(raw) as { version?: unknown };
+			if (typeof parsed.version === "string" && parsed.version.length > 0) {
+				return parsed.version;
+			}
+		} catch {
+			// try next candidate
+		}
+	}
+	return "0.0.0";
+}
+
+function resolveResourceScope(uri: string, roots: ParsedRoot[]): string {
+	const cloudPath = uri.startsWith("cloud-fs://")
+		? uri.slice("cloud-fs://".length)
+		: uri;
+	const isDir =
+		cloudPath.endsWith("/") || roots.some((r) => r.uri === cloudPath);
+	return isDir ? SCOPES.SEARCH : SCOPES.READ;
+}
+
+function wrapToolHandler(
+	name: string,
+	handler: (...args: unknown[]) => Promise<unknown>,
+	ctx: ServerContext,
+	dlpPatterns?: readonly DlpPattern[],
+) {
+	return async (...handlerArgs: unknown[]) => {
+		const start = performance.now();
+		const rawArgs = (handlerArgs[0] ?? {}) as Record<string, unknown>;
+		try {
+			const result = (await handler(...handlerArgs)) as
+				| {
+						content?: Array<{ type?: string; text?: string }>;
+						isError?: boolean;
+				  }
+				| undefined;
+
+			let redactionCount = 0;
+			if (dlpPatterns && result?.content && Array.isArray(result.content)) {
+				for (const item of result.content) {
+					if (item.type === "text" && typeof item.text === "string") {
+						const res = sanitizeContent(item.text, dlpPatterns);
+						item.text = res.sanitized;
+						redactionCount += res.redactionCount;
+					}
+				}
+			}
+
+			if (ctx.auditLogger) {
+				const isError = Boolean(result?.isError);
+				const firstText = result?.content?.find(
+					(c) => c.type === "text" && typeof c.text === "string",
+				)?.text;
+				ctx.auditLogger.logToolCall(name, rawArgs, {
+					success: !isError,
+					...(isError && firstText !== undefined && { error: firstText }),
+					duration_ms: performance.now() - start,
+					...(dlpPatterns && { redactionCount, dlpPatterns }),
+				});
+			}
+
+			return result;
+		} catch (err) {
+			ctx.auditLogger?.logToolCall(name, rawArgs, {
+				success: false,
+				error: err instanceof Error ? err.message : String(err),
+				duration_ms: performance.now() - start,
+				...(dlpPatterns && { dlpPatterns }),
+			});
+			throw err;
+		}
+	};
+}
+
+function wrapResourceHandler(
+	fallbackUri: string,
+	handler: (...args: unknown[]) => Promise<unknown>,
+	ctx: ServerContext,
+	dlpPatterns?: readonly DlpPattern[],
+) {
+	return async (uriArg: unknown, ...rest: unknown[]) => {
+		const rawUri =
+			uriArg instanceof URL
+				? uriArg.href
+				: typeof uriArg === "string"
+					? uriArg
+					: fallbackUri;
+		if (rawUri.startsWith("ui://")) {
+			return handler(uriArg, ...rest);
+		}
+		const uri = rawUri.replace(
+			/^cloud-fs:\/\/([a-z][a-z0-9]*)\/\//,
+			"cloud-fs://$1://",
+		);
+		const start = performance.now();
+		const scope = resolveResourceScope(uri, ctx.roots);
+		try {
+			const result = (await handler(uriArg, ...rest)) as
+				| { contents?: Array<{ text?: string }> }
+				| undefined;
+
+			let redactionCount = 0;
+			if (dlpPatterns && result?.contents && Array.isArray(result.contents)) {
+				for (const item of result.contents) {
+					if (typeof item.text === "string") {
+						const res = sanitizeContent(item.text, dlpPatterns);
+						item.text = res.sanitized;
+						redactionCount += res.redactionCount;
+					}
+				}
+			}
+
+			ctx.auditLogger?.logResourceRead(
+				uri,
+				scope,
+				redactionCount,
+				undefined,
+				undefined,
+				undefined,
+				performance.now() - start,
+			);
+			return result;
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			ctx.auditLogger?.logResourceRead(
+				uri,
+				scope,
+				0,
+				msg,
+				undefined,
+				undefined,
+				performance.now() - start,
+			);
+			throw err;
+		}
+	};
 }
 
 /**
@@ -86,20 +242,13 @@ async function tryRegisterShellApp(server: McpServer): Promise<void> {
 			let html: string;
 			try {
 				const fs = await import("node:fs/promises");
-				const path = await import("node:path");
 				// Prefer the bundled build (single-file HTML with inlined JS/CSS).
-				// When running from source (bun src/server.ts), import.meta.dirname
+				// When running from source (bun src/server.ts), MODULE_DIR
 				// is "src/", so we resolve upward to find dist/app/.
 				// When running from dist (node dist/server.js), it's "dist/".
 				const candidates = [
-					path.resolve(
-						import.meta.dirname,
-						"..",
-						"dist",
-						"app",
-						"shell-app.html",
-					),
-					path.resolve(import.meta.dirname, "app", "shell-app.html"),
+					resolve(MODULE_DIR, "..", "dist", "app", "shell-app.html"),
+					resolve(MODULE_DIR, "app", "shell-app.html"),
 				];
 				html = "";
 				for (const candidate of candidates) {
@@ -180,64 +329,30 @@ async function tryRegisterShellApp(server: McpServer): Promise<void> {
 export async function createMcpServer(ctx: ServerContext): Promise<McpServer> {
 	const server = new McpServer({
 		name: "mcp-server-cloud-fs",
-		version: "0.4.0",
+		version: readPackageVersion(),
 	});
 
-	// If audit logging is enabled, wrap registerTool to intercept handler calls.
-	if (ctx.auditLogger) {
-		const logger = ctx.auditLogger;
-		const original = server.registerTool.bind(server);
-		// biome-ignore lint/suspicious/noExplicitAny: wrapping generic registerTool overloads
-		(server as any).registerTool = (name: string, ...rest: any[]) => {
-			// Last argument is the handler callback
-			const handler = rest[rest.length - 1];
-			if (typeof handler === "function") {
-				rest[rest.length - 1] = async (...handlerArgs: unknown[]) => {
-					const start = performance.now();
-					try {
-						const result = await handler(...handlerArgs);
-						logger.logToolCall(
-							name,
-							(handlerArgs[0] ?? {}) as Record<string, unknown>,
-							{ success: true, duration_ms: performance.now() - start },
-						);
-						return result;
-					} catch (err) {
-						logger.logToolCall(
-							name,
-							(handlerArgs[0] ?? {}) as Record<string, unknown>,
-							{
-								success: false,
-								error: (err as Error).message,
-								duration_ms: performance.now() - start,
-							},
-						);
-						throw err;
-					}
-				};
-			}
-			// biome-ignore lint/suspicious/noExplicitAny: calling original overloaded registerTool
-			return (original as any)(name, ...rest);
-		};
-	}
+	const dlpPatterns = ctx.enableDlp
+		? (ctx.dlpPatterns ?? DEFAULT_DLP_PATTERNS)
+		: undefined;
 
-	// DLP: wrap registerTool to sanitize text responses before delivery.
-	if (ctx.enableDlp) {
-		applyDlpWrapper(server, ctx.dlpPatterns);
-	}
-
-	// Scope-aware tool registration: when grantedScopes is set,
-	// wrap registerTool to skip tools not matching the session's scopes.
-	if (ctx.grantedScopes) {
-		const scopes = ctx.grantedScopes;
-		const original = server.registerTool.bind(server);
-		// biome-ignore lint/suspicious/noExplicitAny: wrapping generic registerTool overloads
-		(server as any).registerTool = (name: string, ...rest: any[]) => {
-			if (!shouldRegisterTool(name, scopes)) return;
-			// biome-ignore lint/suspicious/noExplicitAny: calling original overloaded registerTool
-			return (original as any)(name, ...rest);
-		};
-	}
+	// Single unified tool adapter: scope gate -> handler -> DLP -> audit
+	const originalRegisterTool = server.registerTool.bind(server);
+	// biome-ignore lint/suspicious/noExplicitAny: wrapping generic registerTool overloads
+	(server as any).registerTool = (name: string, ...rest: any[]) => {
+		if (ctx.grantedScopes && !shouldRegisterTool(name, ctx.grantedScopes)) {
+			return;
+		}
+		const handler = rest[rest.length - 1];
+		if (
+			typeof handler === "function" &&
+			(dlpPatterns !== undefined || ctx.auditLogger !== undefined)
+		) {
+			rest[rest.length - 1] = wrapToolHandler(name, handler, ctx, dlpPatterns);
+		}
+		// biome-ignore lint/suspicious/noExplicitAny: calling original overloaded registerTool
+		return (originalRegisterTool as any)(name, ...rest);
+	};
 
 	registerReadTools(server, ctx);
 	registerWriteTools(server, ctx);
@@ -252,13 +367,33 @@ export async function createMcpServer(ctx: ServerContext): Promise<McpServer> {
 	registerAiNativeTools(server, ctx);
 	registerPatchTools(server, ctx);
 
-	// Read-only MCP Resources for client-side browsing
-	registerResources(server, ctx);
-
 	if (ctx.enableShell) {
 		registerShellTool(server, ctx);
 		await tryRegisterShellApp(server);
 	}
+
+	// Wrap registerResource after tryRegisterShellApp so ui:// shell-app.html bypasses DLP/audit
+	if (dlpPatterns !== undefined || ctx.auditLogger !== undefined) {
+		const originalRegisterResource = server.registerResource.bind(server);
+		// biome-ignore lint/suspicious/noExplicitAny: wrapping generic registerResource overloads
+		(server as any).registerResource = (name: string, ...rest: any[]) => {
+			const fallbackUri = typeof rest[0] === "string" ? rest[0] : name;
+			const handler = rest[rest.length - 1];
+			if (typeof handler === "function") {
+				rest[rest.length - 1] = wrapResourceHandler(
+					fallbackUri,
+					handler,
+					ctx,
+					dlpPatterns,
+				);
+			}
+			// biome-ignore lint/suspicious/noExplicitAny: calling original overloaded registerResource
+			return (originalRegisterResource as any)(name, ...rest);
+		};
+	}
+
+	// Read-only MCP Resources for client-side browsing
+	registerResources(server, ctx);
 
 	return server;
 }

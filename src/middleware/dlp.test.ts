@@ -150,9 +150,28 @@ describe("sanitizeContent", () => {
 
 	test("can be called multiple times (regex lastIndex reset)", () => {
 		const input = "email: alice@test.com";
-		// Call twice — the regex g flag lastIndex must be reset
+		// Call twice — caller RegExp lastIndex must never be mutated
 		sanitizeContent(input, DEFAULT_DLP_PATTERNS);
 		const { sanitized } = sanitizeContent(input, DEFAULT_DLP_PATTERNS);
 		expect(sanitized).toBe("email: [REDACTED:EMAIL]");
+	});
+
+	test("clones non-global patterns and preserves literal $ sequences in replacement", () => {
+		const customRegex = /TOKEN-[A-Z0-9]+/;
+		customRegex.lastIndex = 5;
+		const custom: DlpPattern[] = [
+			{
+				name: "NonGlobal",
+				pattern: customRegex,
+				replacement: "[$&:$1:REDACTED]",
+			},
+		];
+		const { sanitized, redactionCount } = sanitizeContent(
+			"first TOKEN-AAA then TOKEN-BBB",
+			custom,
+		);
+		expect(redactionCount).toBe(2);
+		expect(sanitized).toBe("first [$&:$1:REDACTED] then [$&:$1:REDACTED]");
+		expect(customRegex.lastIndex).toBe(5);
 	});
 });

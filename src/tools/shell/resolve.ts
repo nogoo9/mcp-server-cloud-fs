@@ -19,6 +19,11 @@ export function resolveShellPath(
 	// Absolute URIs bypass cwd entirely
 	if (ABS_URI_RE.test(path)) return resolveToolPath(roots, path);
 
+	// Leading "/" means root-relative (ignore cwd)
+	if (path.startsWith("/")) {
+		return resolveToolPath(roots, path.replace(/^\/+/, ""));
+	}
+
 	// Prepend cwd to relative paths
 	const effective = cwd ? `${cwd}/${path}` : path;
 	return resolveToolPath(roots, effective);

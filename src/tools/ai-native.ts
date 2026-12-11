@@ -5,28 +5,48 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
 
-type TextToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
+const SAMPLE_LIMIT_BYTES = 65_536; // 64 KB per boundary read
 
-function ok(text: string): TextToolResult {
-	return { content: [{ type: "text", text }] };
+// ── UTF-8 boundary helpers ────────────────────────────────────────────────
+
+/** Drop incomplete trailing multi-byte UTF-8 sequence when slicing a head buffer. */
+function trimTrailingUtf8(buf: Buffer): Buffer {
+	if (buf.length === 0) return buf;
+	const minStart = Math.max(0, buf.length - 4);
+	for (let i = buf.length - 1; i >= minStart; i--) {
+		const b = buf[i]!;
+		if ((b & 0x80) === 0) {
+			// Trailing ASCII byte — boundary is already clean
+			return buf;
+		}
+		if ((b & 0xc0) !== 0x80) {
+			// Found leading byte of last UTF-8 character
+			let expectedLen = 1;
+			if ((b & 0xe0) === 0xc0) expectedLen = 2;
+			else if ((b & 0xf0) === 0xe0) expectedLen = 3;
+			else if ((b & 0xf8) === 0xf0) expectedLen = 4;
+			else return buf.subarray(0, i);
+
+			return buf.length - i < expectedLen ? buf.subarray(0, i) : buf;
+		}
+	}
+	return buf;
 }
 
-function err(text: string): TextToolResult {
-	return { isError: true, content: [{ type: "text", text }] };
+/** Skip leading UTF-8 continuation bytes (0x80-0xBF) when slicing a tail buffer. */
+function trimLeadingUtf8(buf: Buffer): Buffer {
+	let start = 0;
+	while (start < buf.length && (buf[start]! & 0xc0) === 0x80) {
+		start++;
+	}
+	return start === 0 ? buf : buf.subarray(start);
 }
 
-// ── CSV schema detection ──────────────────────────────────────────────────
+// ── CSV / TSV schema detection ────────────────────────────────────────────
 
 function inferCsvType(value: string): string {
 	const trimmed = value.trim();
@@ -38,7 +58,7 @@ function inferCsvType(value: string): string {
 	return "string";
 }
 
-function parseCsvLine(line: string): string[] {
+function parseCsvLine(line: string, delimiter = ","): string[] {
 	const fields: string[] = [];
 	let current = "";
 	let inQuotes = false;
@@ -58,7 +78,7 @@ function parseCsvLine(line: string): string[] {
 			}
 		} else if (ch === '"') {
 			inQuotes = true;
-		} else if (ch === ",") {
+		} else if (ch === delimiter) {
 			fields.push(current);
 			current = "";
 		} else {
@@ -69,21 +89,41 @@ function parseCsvLine(line: string): string[] {
 	return fields;
 }
 
-interface CsvSchema {
-	format: "csv";
+interface DelimitedSchema {
+	format: "csv" | "tsv";
 	columns: Array<{ name: string; inferredType: string; sample: string }>;
 	columnCount: number;
-	rowCount: number;
+	rowCount?: number;
+	sampledRowCount: number;
+	truncated: boolean;
+	sampledBytes: number;
+	totalBytes: number;
 }
 
-function detectCsvSchema(text: string): CsvSchema {
+function detectDelimitedSchema(
+	text: string,
+	format: "csv" | "tsv",
+	truncated: boolean,
+	sampledBytes: number,
+	totalBytes: number,
+): DelimitedSchema {
+	const delimiter = format === "tsv" ? "\t" : ",";
 	const lines = text.split("\n").filter((l) => l.trim().length > 0);
 	if (lines.length === 0) {
-		return { format: "csv", columns: [], columnCount: 0, rowCount: 0 };
+		return {
+			format,
+			columns: [],
+			columnCount: 0,
+			...(!truncated && { rowCount: 0 }),
+			sampledRowCount: 0,
+			truncated,
+			sampledBytes,
+			totalBytes,
+		};
 	}
 
-	const headers = parseCsvLine(lines[0]!);
-	const sampleRows = lines.slice(1, 6).map(parseCsvLine);
+	const headers = parseCsvLine(lines[0]!, delimiter);
+	const sampleRows = lines.slice(1, 6).map((l) => parseCsvLine(l, delimiter));
 	const dataRowCount = lines.length - 1;
 
 	const columns = headers.map((name, i) => {
@@ -108,14 +148,18 @@ function detectCsvSchema(text: string): CsvSchema {
 	});
 
 	return {
-		format: "csv",
+		format,
 		columns,
 		columnCount: headers.length,
-		rowCount: dataRowCount,
+		...(!truncated && { rowCount: dataRowCount }),
+		sampledRowCount: dataRowCount,
+		truncated,
+		sampledBytes,
+		totalBytes,
 	};
 }
 
-// ── JSON schema detection ─────────────────────────────────────────────────
+// ── JSON / JSONL schema detection ─────────────────────────────────────────
 
 interface JsonSchema {
 	format: "json";
@@ -159,6 +203,73 @@ function detectJsonSchema(text: string): JsonSchema {
 	return { format: "json", rootType: "primitive" };
 }
 
+function detectJsonlSchema(
+	text: string,
+	truncated: boolean,
+	sampledBytes: number,
+	totalBytes: number,
+	size: number,
+): Record<string, unknown> {
+	const lines = text.split("\n").filter((l) => l.trim().length > 0);
+	if (lines.length === 0) {
+		return {
+			format: "jsonl",
+			sampledRecords: 0,
+			...(!truncated && { recordCount: 0 }),
+			keys: [],
+			shape: {},
+			truncated,
+			sampledBytes,
+			totalBytes,
+		};
+	}
+
+	const shape: Record<string, string> = {};
+	const keySet = new Set<string>();
+	let sampledRecords = 0;
+
+	for (const line of lines.slice(0, 20)) {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			if (sampledRecords === 0) {
+				return {
+					format: "jsonl",
+					error: "Invalid JSONL",
+					size,
+					truncated,
+					sampledBytes,
+					totalBytes,
+				};
+			}
+			break;
+		}
+		sampledRecords++;
+		if (
+			parsed !== null &&
+			typeof parsed === "object" &&
+			!Array.isArray(parsed)
+		) {
+			for (const [k, v] of Object.entries(parsed)) {
+				keySet.add(k);
+				shape[k] = Array.isArray(v) ? "array" : typeof v;
+			}
+		}
+	}
+
+	return {
+		format: "jsonl",
+		sampledRecords,
+		...(!truncated && { recordCount: lines.length }),
+		keys: [...keySet],
+		shape,
+		truncated,
+		sampledBytes,
+		totalBytes,
+	};
+}
+
 // ── Tool handlers ─────────────────────────────────────────────────────────
 
 export async function handleGetFileSchema(
@@ -168,19 +279,127 @@ export async function handleGetFileSchema(
 	try {
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const stat = await ctx.vfs.stat(root, key);
-		const buffer = await ctx.vfs.get(root, key);
-		const text = buffer.toString("utf8");
 		const ext = key.split(".").pop()?.toLowerCase() ?? "";
+		const format =
+			ext === "csv" || ext === "tsv" || ext === "json" || ext === "jsonl"
+				? ext
+				: "text";
 
-		if (ext === "csv" || ext === "tsv") {
-			const schema = detectCsvSchema(text);
+		if (stat.size === 0) {
+			return ok(
+				JSON.stringify(
+					{
+						format,
+						size: 0,
+						empty: true,
+						truncated: false,
+						sampledBytes: 0,
+						totalBytes: 0,
+						...((format === "csv" || format === "tsv") && {
+							columns: [],
+							columnCount: 0,
+							rowCount: 0,
+							sampledRowCount: 0,
+						}),
+						...(format === "text" && {
+							lineCount: 0,
+							contentType: stat.contentType ?? "text/plain",
+						}),
+					},
+					null,
+					2,
+				),
+			);
+		}
+
+		const byteTruncated = stat.size > SAMPLE_LIMIT_BYTES;
+		const buffer = await ctx.vfs.get(
+			root,
+			key,
+			byteTruncated
+				? { startByte: 0, endByte: SAMPLE_LIMIT_BYTES - 1 }
+				: undefined,
+		);
+		const sampledBytes = buffer.length;
+		const totalBytes = stat.size;
+		let text = (byteTruncated ? trimTrailingUtf8(buffer) : buffer).toString(
+			"utf8",
+		);
+
+		if (format === "csv" || format === "tsv") {
+			if (byteTruncated) {
+				const lastNl = text.lastIndexOf("\n");
+				if (lastNl >= 0) text = text.slice(0, lastNl);
+			}
+			const schema = detectDelimitedSchema(
+				text,
+				format,
+				byteTruncated,
+				sampledBytes,
+				totalBytes,
+			);
 			return ok(JSON.stringify(schema, null, 2));
 		}
 
-		if (ext === "json" || ext === "jsonl") {
+		if (format === "jsonl") {
+			if (byteTruncated) {
+				const lastNl = text.lastIndexOf("\n");
+				if (lastNl === -1) {
+					return ok(
+						JSON.stringify(
+							{
+								format: "jsonl",
+								truncated: true,
+								sampledBytes,
+								totalBytes,
+								note: "First JSONL record exceeds 64 KB sample limit",
+							},
+							null,
+							2,
+						),
+					);
+				}
+				text = text.slice(0, lastNl);
+			}
+			return ok(
+				JSON.stringify(
+					detectJsonlSchema(
+						text,
+						byteTruncated,
+						sampledBytes,
+						totalBytes,
+						stat.size,
+					),
+					null,
+					2,
+				),
+			);
+		}
+
+		if (format === "json") {
+			if (byteTruncated) {
+				return ok(
+					JSON.stringify(
+						{
+							format: "json",
+							truncated: true,
+							sampledBytes,
+							totalBytes,
+						},
+						null,
+						2,
+					),
+				);
+			}
 			try {
 				const schema = detectJsonSchema(text);
-				return ok(JSON.stringify(schema, null, 2));
+				return ok(
+					JSON.stringify(
+						{ ...schema, truncated: false, sampledBytes, totalBytes },
+						null,
+						2,
+					),
+				);
 			} catch {
 				return ok(
 					JSON.stringify(
@@ -188,6 +407,9 @@ export async function handleGetFileSchema(
 							format: "json",
 							error: "Invalid JSON",
 							size: stat.size,
+							truncated: false,
+							sampledBytes,
+							totalBytes,
 						},
 						null,
 						2,
@@ -197,6 +419,27 @@ export async function handleGetFileSchema(
 		}
 
 		// Generic text file
+		if (byteTruncated) {
+			const lastNl = text.lastIndexOf("\n");
+			if (lastNl >= 0) text = text.slice(0, lastNl);
+			const sampledLines = text.split("\n");
+			return ok(
+				JSON.stringify(
+					{
+						format: "text",
+						sampledLineCount: sampledLines.length,
+						size: stat.size,
+						contentType: stat.contentType ?? "text/plain",
+						truncated: true,
+						sampledBytes,
+						totalBytes,
+					},
+					null,
+					2,
+				),
+			);
+		}
+
 		const lines = text.split("\n");
 		return ok(
 			JSON.stringify(
@@ -205,6 +448,9 @@ export async function handleGetFileSchema(
 					lineCount: lines.length,
 					size: stat.size,
 					contentType: stat.contentType ?? "text/plain",
+					truncated: false,
+					sampledBytes,
+					totalBytes,
 				},
 				null,
 				2,
@@ -225,6 +471,70 @@ export async function handleSummarizeFile(
 		const ext = key.split(".").pop()?.toLowerCase() ?? "";
 		const maxLines = args.max_lines ?? 20;
 
+		if (stat.size === 0) {
+			return ok(
+				JSON.stringify(
+					{
+						path: args.path,
+						size: 0,
+						empty: true,
+						lineCount: 0,
+						extension: ext || undefined,
+						contentType: stat.contentType ?? "text/plain",
+						head: "",
+						truncated: false,
+						sampledBytes: 0,
+						totalBytes: 0,
+					},
+					null,
+					2,
+				),
+			);
+		}
+
+		if (stat.size > SAMPLE_LIMIT_BYTES) {
+			const [headBuf, tailBuf] = await Promise.all([
+				ctx.vfs.get(root, key, {
+					startByte: 0,
+					endByte: SAMPLE_LIMIT_BYTES - 1,
+				}),
+				ctx.vfs.get(root, key, {
+					startByte: Math.max(0, stat.size - SAMPLE_LIMIT_BYTES),
+					endByte: stat.size - 1,
+				}),
+			]);
+
+			let headText = trimTrailingUtf8(headBuf).toString("utf8");
+			const lastNl = headText.lastIndexOf("\n");
+			if (lastNl >= 0) headText = headText.slice(0, lastNl);
+
+			let tailText = trimLeadingUtf8(tailBuf).toString("utf8");
+			const firstNl = tailText.indexOf("\n");
+			if (firstNl >= 0) tailText = tailText.slice(firstNl + 1);
+
+			const headAllLines = headText.split("\n");
+			const tailAllLines = tailText.split("\n");
+
+			return ok(
+				JSON.stringify(
+					{
+						path: args.path,
+						size: stat.size,
+						sampledLineCount: headAllLines.length + tailAllLines.length,
+						extension: ext || undefined,
+						contentType: stat.contentType ?? "text/plain",
+						head: headAllLines.slice(0, maxLines).join("\n"),
+						tail: tailAllLines.slice(-5).join("\n"),
+						truncated: true,
+						sampledBytes: headBuf.length + tailBuf.length,
+						totalBytes: stat.size,
+					},
+					null,
+					2,
+				),
+			);
+		}
+
 		const buffer = await ctx.vfs.get(root, key);
 		const text = buffer.toString("utf8");
 		const lines = text.split("\n");
@@ -239,11 +549,13 @@ export async function handleSummarizeFile(
 			extension: ext || undefined,
 			contentType: stat.contentType ?? "text/plain",
 			head: headLines.join("\n"),
+			truncated: tailLines !== undefined,
+			sampledBytes: buffer.length,
+			totalBytes: stat.size,
 		};
 
 		if (tailLines) {
 			summary.tail = tailLines.join("\n");
-			summary.truncated = true;
 		}
 
 		return ok(JSON.stringify(summary, null, 2));

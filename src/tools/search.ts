@@ -4,17 +4,9 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { minimatch } from "minimatch";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
-import type { ParsedRoot } from "../providers/interface.js";
-import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult, type ToolContext } from "./types.js";
 
-type Ctx = {
-	vfs: VirtualFS;
-	roots: ParsedRoot[];
-};
-type ToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
+type Ctx = Pick<ToolContext, "vfs" | "roots">;
 
 export async function handleSearchFiles(
 	args: {
@@ -23,7 +15,7 @@ export async function handleSearchFiles(
 		excludePatterns?: string[] | undefined;
 	},
 	ctx: Ctx,
-): Promise<ToolResult> {
+): Promise<TextToolResult> {
 	try {
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const prefix = key ? `${key}/` : "";
@@ -36,21 +28,11 @@ export async function handleSearchFiles(
 			.filter((k) => !exclude.some((p) => minimatch(k, p, { dot: true })));
 
 		if (matches.length === 0) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: `No matches found for pattern: ${args.pattern}`,
-					},
-				],
-			};
+			return ok(`No matches found for pattern: ${args.pattern}`);
 		}
-		return { content: [{ type: "text", text: matches.join("\n") }] };
-	} catch (err) {
-		return {
-			isError: true,
-			content: [{ type: "text", text: (err as Error).message }],
-		};
+		return ok(matches.join("\n"));
+	} catch (e) {
+		return err((e as Error).message);
 	}
 }
 

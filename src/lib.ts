@@ -24,9 +24,11 @@ export type { Scope } from "./auth/scopes.js";
 export {
 	ALL_SCOPES,
 	getRequiredScope,
+	getToolsForScopes,
 	hasScope,
 	parseScopes,
 	SCOPES,
+	shouldRegisterTool,
 } from "./auth/scopes.js";
 export type {
 	EnterpriseAuthOptions,
@@ -57,6 +59,12 @@ export {
 	FileAuditSink,
 	StderrAuditSink,
 } from "./middleware/audit.js";
+export type { DlpPattern } from "./middleware/dlp.js";
+export {
+	applyDlpWrapper,
+	DEFAULT_DLP_PATTERNS,
+	sanitizeContent,
+} from "./middleware/dlp.js";
 export type { RateLimiter, RateLimitResult } from "./middleware/rate-limit.js";
 // Middleware (v0.4.0)
 export {

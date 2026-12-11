@@ -1,29 +1,19 @@
-#!/usr/bin/env bun
-import { readFileSync } from "node:fs";
-import { FilesystemStore } from "./cache/filesystem.js";
-import type { CacheStore } from "./cache/interface.js";
-import { MemoryStore } from "./cache/memory.js";
-import { PassThroughCache } from "./cache/passthrough.js";
-import { createRedisStore } from "./cache/redis.js";
+#!/usr/bin/env node
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { buildVfs, parseNumericFlag, seedDemoContent } from "./bootstrap.js";
 import { parseUri } from "./path-utils.js";
-import { AzureProvider } from "./providers/azure.js";
-import { GcsProvider } from "./providers/gcs.js";
-import type { ParsedRoot, StorageProvider } from "./providers/interface.js";
-import { MemoryProvider } from "./providers/memory.js";
-import { S3Provider } from "./providers/s3.js";
-
 import { createMcpServer } from "./server.js";
 import {
 	createTransport,
 	DEFAULT_TRANSPORT_OPTIONS,
 	type TransportType,
 } from "./transports/index.js";
-import { VirtualFS } from "./vfs.js";
 
 // nosemgrep: redis-unencrypted-transport — help text documenting the default, not a connection
 const DEFAULT_REDIS_URL = "redis://localhost:6379";
 
-function usage(): never {
+function printUsage(): void {
 	console.error(`Usage: cloud-fs-mcp <s3|azure|gcs|memory|sqlite> <root-uri> [root-uri...] [options]
 
 Providers:
@@ -73,17 +63,16 @@ Tools:
   --enable-delete                Enable the delete_file tool (disabled by default)
   --enable-shell                 Enable the shell tool (disabled by default)
   --enable-dlp                   Enable DLP content sanitization (redacts PII/secrets from responses)
-  --grep-max-objects <n>         Max objects grep_files will scan per call (default: 1000)
+  --grep-max-objects <n>         Max objects grep_files will scan per call (default: 100)
   --seed-demo                    Seed the VFS with sample files for demo / exploration
 
 Credentials are always sourced from SDK credential chains (env, ~/.aws, ADC, etc.).
 Redis URL via env: REDIS_URL (default: ${DEFAULT_REDIS_URL}, use rediss:// for TLS)
 Custom CA via env: NODE_EXTRA_CA_CERTS=<path> (or use --ca-file <path> for S3-compatible + Redis)
 `);
-	process.exit(1);
 }
 
-interface CliArgs {
+export interface CliArgs {
 	providerName: "s3" | "azure" | "gcs" | "memory" | "sqlite";
 	rootUris: string[];
 	region?: string;
@@ -99,7 +88,6 @@ interface CliArgs {
 	enableShell: boolean;
 	sqliteDb?: string;
 	seedDemo: boolean;
-	// v0.4.0 — transport & production
 	transport: TransportType;
 	port: number;
 	host: string;
@@ -115,22 +103,31 @@ interface CliArgs {
 	requestLogging: boolean;
 	enableSecurityHeaders: boolean;
 	securityHeadersOptions?: Record<string, unknown>;
-	// v0.4.1 — TLS
 	caFile?: string;
-	// v1.0.0 — audit
 	auditLog: boolean;
 	auditLogFile?: string;
-	// v0.7.0 — DLP
 	enableDlp: boolean;
 }
 
-function parseArgs(argv: string[]): CliArgs {
+function requireArg(args: string[], index: number, flag: string): string {
+	const value = args[index];
+	if (value === undefined) {
+		throw new Error(`Missing value for ${flag}`);
+	}
+	return value;
+}
+
+export function parseArgs(argv: string[]): CliArgs {
 	const args = argv.slice(2);
-	if (args.length < 2) usage();
+	if (args.length < 2) {
+		throw new Error("Provider and at least one root URI are required.");
+	}
 
 	const providerArg = args[0]!;
 	const validProviders = ["s3", "azure", "gcs", "memory", "sqlite"];
-	if (!validProviders.includes(providerArg)) usage();
+	if (!validProviders.includes(providerArg)) {
+		throw new Error(`Invalid provider: ${providerArg}`);
+	}
 
 	const rootUris: string[] = [];
 	let region: string | undefined;
@@ -141,7 +138,7 @@ function parseArgs(argv: string[]): CliArgs {
 	let cacheDir: string | undefined;
 	let noCache = false;
 	let enableDelete = false;
-	let grepMaxObjects = 1000;
+	let grepMaxObjects = 100;
 	let gcsEndpoint: string | undefined;
 	let enableShell = false;
 	let sqliteDb: string | undefined;
@@ -149,7 +146,6 @@ function parseArgs(argv: string[]): CliArgs {
 	let caFile: string | undefined;
 	let enableDlp = false;
 
-	// v0.4.0 — transport & production flags
 	let transport: TransportType = "stdio";
 	let port = DEFAULT_TRANSPORT_OPTIONS.port;
 	let host = DEFAULT_TRANSPORT_OPTIONS.host;
@@ -179,139 +175,138 @@ function parseArgs(argv: string[]): CliArgs {
 		) {
 			rootUris.push(arg);
 		} else if (arg === "--region") {
-			region = args[++i];
+			region = requireArg(args, ++i, arg);
 		} else if (arg === "--endpoint") {
-			endpoint = args[++i];
+			endpoint = requireArg(args, ++i, arg);
 		} else if (arg === "--cache-store") {
-			const val = args[++i];
+			const val = requireArg(args, ++i, arg);
 			if (val !== "memory" && val !== "fs" && val !== "redis") {
-				console.error(`Invalid --cache-store value: ${String(val)}`);
-				usage();
+				throw new Error(`Invalid --cache-store value: ${val}`);
 			}
 			cacheStore = val;
 		} else if (arg === "--cache-ttl") {
-			cacheTtlMs = Number(args[++i]) * 1000;
+			cacheTtlMs =
+				parseNumericFlag(arg, args[++i], { min: 1, max: 86400 }) * 1000;
 		} else if (arg === "--sync-debounce") {
-			syncDebounceMs = Number(args[++i]);
+			syncDebounceMs = parseNumericFlag(arg, args[++i], {
+				min: 0,
+				max: 3_600_000,
+				integer: true,
+			});
 		} else if (arg === "--cache-dir") {
-			cacheDir = args[++i];
+			cacheDir = requireArg(args, ++i, arg);
 		} else if (arg === "--no-cache") {
 			noCache = true;
 		} else if (arg === "--enable-delete") {
 			enableDelete = true;
 		} else if (arg === "--grep-max-objects") {
-			const val = Number(args[++i]);
-			if (!Number.isInteger(val) || val < 1) {
-				console.error(
-					`Invalid --grep-max-objects value: must be a positive integer`,
-				);
-				usage();
-			}
-			grepMaxObjects = val;
+			grepMaxObjects = parseNumericFlag(arg, args[++i], {
+				min: 1,
+				max: 100_000,
+				integer: true,
+			});
 		} else if (arg === "--gcs-endpoint") {
-			gcsEndpoint = args[++i];
+			gcsEndpoint = requireArg(args, ++i, arg);
 		} else if (arg === "--enable-shell") {
 			enableShell = true;
 		} else if (arg === "--sqlite-db") {
-			sqliteDb = args[++i];
+			sqliteDb = requireArg(args, ++i, arg);
 		} else if (arg === "--seed-demo") {
 			seedDemo = true;
 		} else if (arg === "--enable-dlp") {
 			enableDlp = true;
-			// v0.4.0 — transport & production flags
 		} else if (arg === "--transport") {
-			const val = args[++i];
+			const val = requireArg(args, ++i, arg);
 			if (val !== "stdio" && val !== "http" && val !== "ws") {
-				console.error(
-					`Invalid --transport value: ${String(val)}. Must be stdio, http, or ws.`,
+				throw new Error(
+					`Invalid --transport value: ${val}. Must be stdio, http, or ws.`,
 				);
-				usage();
 			}
 			transport = val;
 		} else if (arg === "--port") {
-			port = Number(args[++i]);
+			port = parseNumericFlag(arg, args[++i], {
+				min: 1,
+				max: 65535,
+				integer: true,
+			});
 		} else if (arg === "--host") {
-			host = args[++i]!;
+			host = requireArg(args, ++i, arg);
 		} else if (arg === "--auth") {
-			const val = args[++i];
+			const val = requireArg(args, ++i, arg);
 			if (val !== "none" && val !== "builtin" && val !== "external") {
-				console.error(
-					`Invalid --auth value: ${String(val)}. Must be none, builtin, or external.`,
+				throw new Error(
+					`Invalid --auth value: ${val}. Must be none, builtin, or external.`,
 				);
-				usage();
 			}
 			auth = val;
 		} else if (arg === "--auth-issuer") {
-			authIssuer = args[++i];
+			authIssuer = requireArg(args, ++i, arg);
 		} else if (arg === "--auth-jwks-uri") {
-			authJwksUri = args[++i];
+			authJwksUri = requireArg(args, ++i, arg);
 		} else if (arg === "--auth-audience") {
-			authAudience = args[++i];
+			authAudience = requireArg(args, ++i, arg);
 		} else if (arg === "--auth-client-credentials") {
 			authClientCredentials = true;
 		} else if (arg === "--auth-enterprise-idp") {
-			authEnterpriseIdp = args[++i];
+			authEnterpriseIdp = requireArg(args, ++i, arg);
 		} else if (arg === "--cors-origin") {
-			corsOrigins.push(args[++i]!);
+			corsOrigins.push(requireArg(args, ++i, arg));
 		} else if (arg === "--rate-limit") {
-			rateLimit = Number(args[++i]);
+			rateLimit = parseNumericFlag(arg, args[++i], { min: 0, max: 100_000 });
 		} else if (arg === "--rate-limit-burst") {
-			rateLimitBurst = Number(args[++i]);
+			rateLimitBurst = parseNumericFlag(arg, args[++i], {
+				min: 1,
+				max: 10_000,
+				integer: true,
+			});
 		} else if (arg === "--request-logging") {
 			requestLogging = true;
 		} else if (arg === "--audit-log") {
 			auditLog = true;
 		} else if (arg === "--audit-log-file") {
 			auditLog = true;
-			auditLogFile = args[++i];
+			auditLogFile = requireArg(args, ++i, arg);
 		} else if (arg === "--ca-file") {
-			caFile = args[++i];
+			caFile = requireArg(args, ++i, arg);
 		} else if (arg === "--security-headers") {
 			enableSecurityHeaders = true;
 		} else if (arg === "--security-headers-config") {
 			enableSecurityHeaders = true;
+			const rawJson = requireArg(args, ++i, arg);
 			try {
-				securityHeadersOptions = JSON.parse(args[++i]!) as Record<
-					string,
-					unknown
-				>;
+				securityHeadersOptions = JSON.parse(rawJson) as Record<string, unknown>;
 			} catch {
-				console.error(
-					"Error: --security-headers-config value must be valid JSON.",
-				);
-				usage();
+				throw new Error("--security-headers-config value must be valid JSON.");
 			}
 		} else if (arg === "--security-headers-config-file") {
 			enableSecurityHeaders = true;
-			const filePath = args[++i]!;
+			const filePath = requireArg(args, ++i, arg);
 			try {
 				const raw = readFileSync(filePath, "utf8");
 				securityHeadersOptions = JSON.parse(raw) as Record<string, unknown>;
 			} catch {
-				console.error(
-					`Error: cannot read or parse --security-headers-config-file: ${filePath}`,
+				throw new Error(
+					`Cannot read or parse --security-headers-config-file: ${filePath}`,
 				);
-				usage();
 			}
 		} else {
-			console.error(`Unknown argument: ${arg}`);
-			usage();
+			throw new Error(`Unknown argument: ${arg}`);
 		}
 	}
 
 	if (rootUris.length === 0) {
-		console.error("Error: at least one root URI is required.");
-		usage();
+		throw new Error("At least one root URI is required.");
+	}
+	if (!noCache && syncDebounceMs >= cacheTtlMs) {
+		throw new Error(
+			`--sync-debounce (${syncDebounceMs} ms) must be less than --cache-ttl (${cacheTtlMs} ms) to avoid TTL eviction before flush.`,
+		);
 	}
 	if (cacheStore === "fs" && !cacheDir) {
-		console.error(
-			"Error: --cache-dir is required when --cache-store fs is set.",
-		);
-		usage();
+		throw new Error("--cache-dir is required when --cache-store fs is set.");
 	}
 	if (providerArg === "sqlite" && !sqliteDb) {
-		console.error("Error: --sqlite-db is required for the sqlite provider.");
-		usage();
+		throw new Error("--sqlite-db is required for the sqlite provider.");
 	}
 
 	return {
@@ -330,7 +325,6 @@ function parseArgs(argv: string[]): CliArgs {
 		enableShell,
 		...(sqliteDb !== undefined && { sqliteDb }),
 		seedDemo,
-		// v0.4.0
 		transport,
 		port,
 		host,
@@ -348,335 +342,30 @@ function parseArgs(argv: string[]): CliArgs {
 		...(auditLogFile !== undefined && { auditLogFile }),
 		enableSecurityHeaders,
 		...(securityHeadersOptions !== undefined && { securityHeadersOptions }),
-		// v0.4.1
 		...(caFile !== undefined && { caFile }),
-		// v0.7.0
 		enableDlp,
 	};
 }
 
-async function seedDemoContent(
-	vfs: VirtualFS,
-	roots: ParsedRoot[],
-): Promise<void> {
-	const root = roots[0]!;
-	const files: [string, string][] = [
-		[
-			"README.md",
-			`# Cloud FS Demo
-
-Welcome to the **cloud-fs** interactive shell!
-
-## Quick Start
-- \`ls\` — list files
-- \`cat README.md\` — view this file
-- \`head -n 5 data/users.csv\` — preview a CSV
-- \`grep TODO src/app.ts\` — search for TODOs
-- \`find -name "*.ts"\` — find TypeScript files
-- \`wc src/app.ts\` — count lines/words/chars
-- \`echo "hello" > notes.txt\` — write a file
-- \`cat notes.txt | wc -l\` — pipe output
-
-## Features
-- Piping: \`cmd1 | cmd2 | cmd3\`
-- Redirect: \`>\` (overwrite), \`>>\` (append), \`<\` (input)
-- 17 POSIX-like commands — type \`help\` for the full list
-`,
-		],
-		[
-			"data/users.csv",
-			`id,name,email,role,active
-1,Alice Chen,alice@example.com,admin,true
-2,Bob Smith,bob@example.com,editor,true
-3,Carol Wu,carol@example.com,viewer,false
-4,Dave Jones,dave@example.com,editor,true
-5,Eve Martin,eve@example.com,admin,true
-6,Frank Lee,frank@example.com,viewer,true
-7,Grace Kim,grace@example.com,editor,false
-8,Hank Patel,hank@example.com,viewer,true
-`,
-		],
-		[
-			"data/config.json",
-			`{
-  "app": "cloud-fs-demo",
-  "version": "0.4.0",
-  "database": {
-    "host": "localhost",
-    "port": 5432,
-    "name": "demo_db"
-  },
-  "features": {
-    "auth": true,
-    "logging": true,
-    "cache_ttl_seconds": 300
-  },
-  "allowed_origins": [
-    "https://example.com",
-    "https://staging.example.com"
-  ]
-}
-`,
-		],
-		[
-			"data/logs.txt",
-			`2024-01-15 08:23:01 INFO  Server started on port 3000
-2024-01-15 08:23:02 INFO  Connected to database
-2024-01-15 08:24:15 WARN  Slow query detected (1.2s): SELECT * FROM users
-2024-01-15 08:30:00 INFO  Health check OK
-2024-01-15 09:01:33 ERROR Connection timeout to redis:6379
-2024-01-15 09:01:34 WARN  Falling back to in-memory cache
-2024-01-15 09:15:00 INFO  Health check OK
-2024-01-15 10:02:44 ERROR Unhandled exception in /api/users: TypeError
-2024-01-15 10:02:45 INFO  Error reported to monitoring
-2024-01-15 11:00:00 INFO  Health check OK
-`,
-		],
-		[
-			"src/app.ts",
-			`// src/app.ts — Main application entry point
-import { createServer } from "./server";
-import { loadConfig } from "./utils";
-
-// TODO: Add authentication middleware
-// TODO: Implement rate limiting
-
-const config = loadConfig();
-
-export function start() {
-  const server = createServer(config);
-  server.listen(config.port, () => {
-    console.log(\`Server running on port \${config.port}\`);
-  });
-}
-
-// Handle graceful shutdown
-process.on("SIGTERM", () => {
-  console.log("Shutting down...");
-  process.exit(0);
-});
-
-start();
-`,
-		],
-		[
-			"src/utils.ts",
-			`// src/utils.ts — Shared utilities
-// TODO: Add input validation helpers
-
-export interface Config {
-  port: number;
-  dbUrl: string;
-  logLevel: "debug" | "info" | "warn" | "error";
-}
-
-export function loadConfig(): Config {
-  return {
-    port: Number(process.env.PORT) || 3000,
-    dbUrl: process.env.DATABASE_URL || "postgres://localhost:5432/demo",
-    logLevel: (process.env.LOG_LEVEL as Config["logLevel"]) || "info",
-  };
-}
-
-export function formatBytes(bytes: number): string {
-  const units = ["B", "KB", "MB", "GB"];
-  let idx = 0;
-  let size = bytes;
-  while (size >= 1024 && idx < units.length - 1) {
-    size /= 1024;
-    idx++;
-  }
-  return \`\${size.toFixed(1)} \${units[idx]}\`;
-}
-`,
-		],
-		[
-			"src/server.ts",
-			`// src/server.ts — HTTP server setup
-import type { Config } from "./utils";
-
-export function createServer(config: Config) {
-  // TODO: Add CORS middleware
-  // TODO: Add request logging
-
-  return {
-    listen: (port: number, cb: () => void) => {
-      cb();
-    },
-  };
-}
-`,
-		],
-		[
-			"docs/getting-started.md",
-			`# Getting Started
-
-## Prerequisites
-- Node.js >= 18
-- A cloud storage account (S3, Azure, or GCS)
-
-## Installation
-\`\`\`bash
-npm install @nogoo9/mcp-server-cloud-fs
-\`\`\`
-
-## Configuration
-Set your credentials via environment variables:
-\`\`\`
-AWS_ACCESS_KEY_ID=...
-AWS_SECRET_ACCESS_KEY=...
-\`\`\`
-
-## Usage
-\`\`\`bash
-npx cloud-fs-mcp s3 s3://my-bucket --enable-shell
-\`\`\`
-`,
-		],
-		[
-			"docs/changelog.md",
-			`# Changelog
-
-## v0.4.0
-- Multi-transport: STDIO, Streamable HTTP, WebSocket
-- OAuth 2.1 authentication (builtin + external IdP)
-- ext-auth extensions (Client Credentials, Enterprise-Managed)
-- Rate limiting, CORS, health checks, structured logging
-
-## v0.3.0
-- Added in-memory and SQLite providers
-- Interactive shell with 17 POSIX-like commands
-- Pipe and redirect support
-- xterm.js MCP App for terminal UI
-
-## v0.2.0
-- VFS layer with cache coherence
-- File search and grep tools
-- Redis and filesystem caches
-
-## v0.1.0
-- Initial release
-- S3, Azure, GCS providers
-- Basic read/write/list tools
-`,
-		],
-	];
-
-	// Create directory markers first
-	const dirs = ["data/", "src/", "docs/"];
-	for (const dir of dirs) {
-		await vfs.put(root, dir, Buffer.alloc(0));
-	}
-
-	// Write all files
-	for (const [key, content] of files) {
-		await vfs.put(root, key, Buffer.from(content, "utf8"));
-	}
-}
-
 async function main(): Promise<void> {
-	const args = parseArgs(process.argv);
+	let args: CliArgs;
+	try {
+		args = parseArgs(process.argv);
+	} catch (err) {
+		console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+		printUsage();
+		process.exit(1);
+	}
+
 	const roots = args.rootUris.map(parseUri);
+	const { vfs, provider, cleanup } = await buildVfs(args, roots);
 
-	// Read custom CA PEM once and pass to providers that support it.
-	let caPem: Buffer | undefined;
-	if (args.caFile) {
-		try {
-			caPem = readFileSync(args.caFile);
-		} catch {
-			console.error(`Error: cannot read --ca-file: ${args.caFile}`);
-			process.exit(1);
-		}
-		if (!caPem.toString().includes("-----BEGIN")) {
-			console.error(
-				`Error: --ca-file does not appear to be a valid PEM file: ${args.caFile}`,
-			);
-			process.exit(1);
-		}
-	}
-
-	let provider: StorageProvider;
-	if (args.providerName === "s3") {
-		provider = new S3Provider({
-			...(args.region !== undefined && { region: args.region }),
-			...(args.endpoint !== undefined && { endpoint: args.endpoint }),
-			...(caPem !== undefined && { caPem }),
-		});
-	} else if (args.providerName === "azure") {
-		const connStr = process.env.AZURE_STORAGE_CONNECTION_STRING;
-		if (!connStr) {
-			console.error(
-				"Error: AZURE_STORAGE_CONNECTION_STRING env var is required for the azure provider.",
-			);
-			process.exit(1);
-		}
-		provider = new AzureProvider({ connectionString: connStr });
-	} else if (args.providerName === "memory") {
-		provider = new MemoryProvider();
-	} else if (args.providerName === "sqlite") {
-		const { SqliteProvider } = await import("./providers/sqlite.js");
-		provider = await SqliteProvider.create({ dbPath: args.sqliteDb! });
-	} else {
-		provider = new GcsProvider({
-			...(process.env.GOOGLE_CLOUD_PROJECT && {
-				projectId: process.env.GOOGLE_CLOUD_PROJECT,
-			}),
-			...(args.gcsEndpoint !== undefined && { apiEndpoint: args.gcsEndpoint }),
-		});
-	}
-
-	const cacheOpts = {
-		ttlMs: args.cacheTtlMs,
-		syncDebounceMs: args.syncDebounceMs,
-	};
-	let cache: CacheStore;
-
-	if (args.noCache) {
-		cache = new PassThroughCache(provider);
-	} else if (args.cacheStore === "fs") {
-		cache = new FilesystemStore(provider, args.cacheDir!, cacheOpts);
-	} else if (args.cacheStore === "redis") {
-		const redisUrl = process.env.REDIS_URL ?? DEFAULT_REDIS_URL;
-		// nosemgrep: redis-unencrypted-transport — intentional check to warn about unencrypted transport
-		if (redisUrl.startsWith("redis://")) {
-			console.warn(
-				// nosemgrep: redis-unencrypted-transport
-				"⚠  Redis connection uses unencrypted redis:// transport. " +
-					"Set REDIS_URL=rediss://... for TLS in production.",
-			);
-		}
-		cache = await createRedisStore(provider, redisUrl, cacheOpts, caPem);
-	} else {
-		cache = new MemoryStore(provider, cacheOpts);
-	}
-
-	// Create VFS overlay and hydrate persisted metadata
-	const vfs = new VirtualFS(provider, cache);
-	await vfs.hydrate();
-
-	// Optionally seed demo content
 	if (args.seedDemo) {
 		await seedDemoContent(vfs, roots);
 		console.error(
 			"Demo content seeded — try: ls, cat README.md, grep TODO, find -name *.ts",
 		);
 	}
-
-	const flushAndExit = async (signal: string): Promise<void> => {
-		console.error(`\nReceived ${signal}, flushing dirty cache entries...`);
-		try {
-			await vfs.flush();
-		} catch (err) {
-			console.error("Flush error:", err);
-		}
-		process.exit(0);
-	};
-	process.on("SIGTERM", () => {
-		void flushAndExit("SIGTERM");
-	});
-	process.on("SIGINT", () => {
-		void flushAndExit("SIGINT");
-	});
 
 	// Set up audit logging if enabled
 	let auditLogger: import("./middleware/audit.js").AuditLogger | undefined;
@@ -696,6 +385,8 @@ async function main(): Promise<void> {
 		const report = await checkHealth(provider, root);
 		if (!report.readable) {
 			process.stderr.write(`\n${formatHealthReport(report)}\n`);
+			await cleanup();
+			await auditLogger?.close();
 			process.exit(1);
 		}
 	}
@@ -711,7 +402,6 @@ async function main(): Promise<void> {
 		...(auditLogger !== undefined && { auditLogger }),
 	});
 
-	// Create and start the selected transport
 	const managed = await createTransport(args.transport, {
 		port: args.port,
 		host: args.host,
@@ -728,6 +418,40 @@ async function main(): Promise<void> {
 		enableSecurityHeaders: args.enableSecurityHeaders,
 		securityHeadersOptions: args.securityHeadersOptions,
 	});
+
+	let shuttingDown = false;
+	const flushAndExit = async (signal: string): Promise<void> => {
+		if (shuttingDown) return;
+		shuttingDown = true;
+		if (signal !== "EOF") {
+			console.error(`\nReceived ${signal}, flushing dirty cache entries...`);
+		}
+		try {
+			await managed.stop();
+		} catch (err) {
+			console.error("Transport stop error:", err);
+		}
+		await cleanup();
+		try {
+			await auditLogger?.close();
+		} catch (err) {
+			console.error("Audit sink close error:", err);
+		}
+		process.exit(0);
+	};
+
+	process.on("SIGTERM", () => {
+		void flushAndExit("SIGTERM");
+	});
+	process.on("SIGINT", () => {
+		void flushAndExit("SIGINT");
+	});
+	if (args.transport === "stdio" && managed.transport) {
+		managed.transport.onclose = () => {
+			void flushAndExit("EOF");
+		};
+	}
+
 	await managed.start(server);
 
 	console.error(
@@ -735,7 +459,19 @@ async function main(): Promise<void> {
 	);
 }
 
-main().catch((err: unknown) => {
-	console.error("Fatal error:", err);
-	process.exit(1);
-});
+function isMainModule(): boolean {
+	const entry = process.argv[1];
+	if (!entry) return false;
+	try {
+		return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return false;
+	}
+}
+
+if (isMainModule()) {
+	main().catch((err: unknown) => {
+		console.error("Fatal error:", err);
+		process.exit(1);
+	});
+}

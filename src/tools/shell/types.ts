@@ -12,6 +12,10 @@ export interface ShellContext {
 	enableDelete?: boolean | undefined;
 	/** Current working directory, relative to the root prefix. TUI-only. */
 	cwd?: string | undefined;
+	/** Hard ceiling on objects scanned in recursive grep (-r). */
+	grepMaxObjects?: number | undefined;
+	/** Per-file byte limit for grep reads (defaults to 5 MB). */
+	grepMaxFileBytes?: number | undefined;
 }
 
 /**

@@ -1,7 +1,7 @@
 services:
   # ── MinIO (S3-compatible) ──────────────────────────────────────────────────
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:latest
     command: server /data --console-address ":9001"
     ports:
       - "9000:9000"
@@ -12,13 +12,13 @@ services:
     volumes:
       - minio-data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   minio-init:
-    image: minio/minio:latest
+    image: pgsty/minio:latest
     depends_on:
       minio:
         condition: service_healthy
@@ -117,7 +117,7 @@ services:
       start_period: 10s
 
   rustfs-init:
-    image: minio/mc:latest
+    image: pgsty/mc:latest
     depends_on:
       rustfs:
         condition: service_healthy

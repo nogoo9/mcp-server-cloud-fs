@@ -33,6 +33,15 @@ export const mv: ShellCommandHandler = async (args, ctx, _stdin) => {
 		ctx.cwd,
 	);
 
+	if (
+		srcRoot.scheme === dstRoot.scheme &&
+		srcRoot.bucket === dstRoot.bucket &&
+		srcKey === dstKey
+	) {
+		await ctx.vfs.stat(srcRoot, srcKey);
+		return "Source and destination are identical; no changes made";
+	}
+
 	await ctx.vfs.copy(srcRoot, srcKey, dstRoot, dstKey);
 	await ctx.vfs.remove(srcRoot, srcKey);
 	return "";

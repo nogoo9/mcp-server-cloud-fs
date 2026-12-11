@@ -266,4 +266,25 @@ describe("MCP e2e — HTTP transport with security headers", () => {
 
 		expect(r.headers.get("x-content-type-options")).toBe("nosniff");
 	});
+
+	it("404 and 400 responses include security headers", async () => {
+		const notFound = await fetch(`${SEC_BASE_URL}/unknown-path`);
+		expect(notFound.status).toBe(404);
+		expect(notFound.headers.get("x-content-type-options")).toBe("nosniff");
+
+		const badSession = await fetch(`${SEC_BASE_URL}/mcp`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"Mcp-Session-Id": "missing-session",
+			},
+			body: "{}",
+		});
+		expect(badSession.status).toBe(404);
+		expect(badSession.headers.get("x-content-type-options")).toBe("nosniff");
+
+		const badRequest = await fetch(`${SEC_BASE_URL}/mcp`, { method: "GET" });
+		expect(badRequest.status).toBe(400);
+		expect(badRequest.headers.get("x-content-type-options")).toBe("nosniff");
+	});
 });

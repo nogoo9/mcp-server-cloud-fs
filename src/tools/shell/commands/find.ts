@@ -55,14 +55,33 @@ export const find: ShellCommandHandler = async (args, ctx, _stdin) => {
 
 		const { objects, prefixes } = await ctx.vfs.list(root, listPrefix);
 
-		// Directories
+		// Directories — derive unique relative prefixes from prefixes + flat keys + markers
 		if (typeFilter !== "f") {
+			const dirSet = new Set<string>();
 			for (const p of prefixes) {
 				const rel = p.startsWith(listPrefix) ? p.slice(listPrefix.length) : p;
-				const basename = rel.replace(/\/$/, "").split("/").pop()!;
+				const clean = rel.replace(/^\/+|\/+$/g, "");
+				if (clean) dirSet.add(clean);
+			}
+			for (const obj of objects) {
+				const rel = obj.key.startsWith(listPrefix)
+					? obj.key.slice(listPrefix.length)
+					: obj.key;
+				if (obj.key.endsWith("/")) {
+					const clean = rel.replace(/^\/+|\/+$/g, "");
+					if (clean) dirSet.add(clean);
+					continue;
+				}
+				const segments = rel.split("/").filter(Boolean);
+				for (let s = 1; s < segments.length; s++) {
+					dirSet.add(segments.slice(0, s).join("/"));
+				}
+			}
+			for (const relDir of [...dirSet].sort()) {
+				const basename = relDir.split("/").pop() ?? relDir;
 				if (namePattern && !minimatch(basename, namePattern, { dot: true }))
 					continue;
-				output.push(`${rel.replace(/\/$/, "")}/`);
+				output.push(`${relDir}/`);
 			}
 		}
 

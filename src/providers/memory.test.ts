@@ -66,7 +66,19 @@ describe("MemoryProvider", () => {
 		expect(info.key).toBe("info.txt");
 		expect(info.size).toBe(5);
 		expect(info.contentType).toBe("text/plain");
+		expect(info.etag).toBe(
+			"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+		);
 		expect(info.lastModified).toBeInstanceOf(Date);
+	});
+
+	it("respects maxKeys limit in listObjects", async () => {
+		const p = new MemoryProvider();
+		await p.putObject(ROOT, "m/1.txt", Buffer.from("1"));
+		await p.putObject(ROOT, "m/2.txt", Buffer.from("2"));
+		await p.putObject(ROOT, "m/3.txt", Buffer.from("3"));
+		const result = await p.listObjects(ROOT, "m/", undefined, 2);
+		expect(result.objects).toHaveLength(2);
 	});
 
 	it("throws on head non-existent key", async () => {

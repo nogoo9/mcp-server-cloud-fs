@@ -130,4 +130,21 @@ describe("handleEditFile", () => {
 		const readback = await c.vfs.get(roots[0]!, "file.txt");
 		expect(readback.toString()).toBe("aaa bbb CCC");
 	});
+
+	it("treats special $ replacement tokens literally in newText", async () => {
+		const provider = makeProvider({
+			getObject: mock(async () => Buffer.from("price is TARGET today")),
+		});
+		const c = ctx(provider, makeCache());
+		const res = await handleEditFile(
+			{
+				path: "s3://test-bucket/file.txt",
+				edits: [{ oldText: "TARGET", newText: "$& $$ $1 $' $`" }],
+			},
+			c,
+		);
+		expect(res.isError).toBeUndefined();
+		const readback = await c.vfs.get(roots[0]!, "file.txt");
+		expect(readback.toString()).toBe("price is $& $$ $1 $' $` today");
+	});
 });

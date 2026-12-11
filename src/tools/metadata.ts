@@ -6,16 +6,12 @@ import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
 import type { StorageProvider } from "../providers/interface.js";
 import type { ServerContext } from "../server.js";
+import { err, ok, type ToolResult } from "./types.js";
 
 interface MetadataCtx {
 	roots: ServerContext["roots"];
 	provider: StorageProvider;
 }
-
-type ToolResult = {
-	content: { type: "text"; text: string }[];
-	isError?: boolean;
-};
 
 /** Handler for get_object_metadata. */
 export async function handleGetObjectMetadata(
@@ -26,42 +22,26 @@ export async function handleGetObjectMetadata(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 
 		if (!ctx.provider.getObjectMetadata) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: "Object metadata is not supported by this storage provider.",
-					},
-				],
-				isError: true,
-			};
+			return err("Object metadata is not supported by this storage provider.");
 		}
 
 		const meta = await ctx.provider.getObjectMetadata(root, key);
-		return {
-			content: [
+		return ok(
+			JSON.stringify(
 				{
-					type: "text",
-					text: JSON.stringify(
-						{
-							key: meta.key,
-							size: meta.size,
-							lastModified: meta.lastModified.toISOString(),
-							contentType: meta.contentType,
-							metadata: meta.metadata,
-							tags: meta.tags,
-						},
-						null,
-						2,
-					),
+					key: meta.key,
+					size: meta.size,
+					lastModified: meta.lastModified.toISOString(),
+					contentType: meta.contentType,
+					metadata: meta.metadata,
+					tags: meta.tags,
 				},
-			],
-		};
-	} catch (err) {
-		return {
-			content: [{ type: "text", text: `Error: ${(err as Error).message}` }],
-			isError: true,
-		};
+				null,
+				2,
+			),
+		);
+	} catch (e) {
+		return err(`Error: ${(e as Error).message}`);
 	}
 }
 
@@ -74,32 +54,18 @@ export async function handleSetObjectTags(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 
 		if (!ctx.provider.setObjectTags) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: "Setting object tags is not supported by this storage provider.",
-					},
-				],
-				isError: true,
-			};
+			return err(
+				"Setting object tags is not supported by this storage provider.",
+			);
 		}
 
 		await ctx.provider.setObjectTags(root, key, args.tags);
 		const tagCount = Object.keys(args.tags).length;
-		return {
-			content: [
-				{
-					type: "text",
-					text: `Set ${tagCount} tag${tagCount === 1 ? "" : "s"} on ${args.path}`,
-				},
-			],
-		};
-	} catch (err) {
-		return {
-			content: [{ type: "text", text: `Error: ${(err as Error).message}` }],
-			isError: true,
-		};
+		return ok(
+			`Set ${tagCount} tag${tagCount === 1 ? "" : "s"} on ${args.path}`,
+		);
+	} catch (e) {
+		return err(`Error: ${(e as Error).message}`);
 	}
 }
 
@@ -116,15 +82,7 @@ export async function handleSearchByTag(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 
 		if (!ctx.provider.getObjectTags) {
-			return {
-				content: [
-					{
-						type: "text",
-						text: "Tag search is not supported by this storage provider.",
-					},
-				],
-				isError: true,
-			};
+			return err("Tag search is not supported by this storage provider.");
 		}
 
 		const maxObjects = Math.min(args.max_objects ?? 100, 1000);
@@ -147,22 +105,13 @@ export async function handleSearchByTag(
 			}
 		}
 
-		return {
-			content: [
-				{
-					type: "text",
-					text:
-						matches.length > 0
-							? `Found ${matches.length} object${matches.length === 1 ? "" : "s"} matching tags:\n${matches.join("\n")}`
-							: "No objects found matching the specified tags.",
-				},
-			],
-		};
-	} catch (err) {
-		return {
-			content: [{ type: "text", text: `Error: ${(err as Error).message}` }],
-			isError: true,
-		};
+		return ok(
+			matches.length > 0
+				? `Found ${matches.length} object${matches.length === 1 ? "" : "s"} matching tags:\n${matches.join("\n")}`
+				: "No objects found matching the specified tags.",
+		);
+	} catch (e) {
+		return err(`Error: ${(e as Error).message}`);
 	}
 }
 

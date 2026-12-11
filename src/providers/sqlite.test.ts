@@ -109,7 +109,34 @@ describe("SqliteProvider", () => {
 		expect(info.key).toBe("info.txt");
 		expect(info.size).toBe(5);
 		expect(info.contentType).toBe("text/plain");
+		expect(info.etag).toBe(
+			"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+		);
 		expect(info.lastModified).toBeInstanceOf(Date);
+		p.close();
+	});
+
+	it("escapes LIKE wildcards (%, _, \\) in listObjects prefix", async () => {
+		const p = await createProvider();
+		await p.putObject(ROOT, "100%_real/a\\b.txt", Buffer.from("yes"));
+		await p.putObject(ROOT, "100Xreal/c.txt", Buffer.from("no"));
+		await p.putObject(ROOT, "10000_real/d.txt", Buffer.from("no"));
+
+		const res1 = await p.listObjects(ROOT, "100%_real/");
+		expect(res1.objects.map((o) => o.key)).toEqual(["100%_real/a\\b.txt"]);
+
+		const res2 = await p.listObjects(ROOT, "100%_real/a\\");
+		expect(res2.objects.map((o) => o.key)).toEqual(["100%_real/a\\b.txt"]);
+		p.close();
+	});
+
+	it("enforces maxKeys limit in listObjects", async () => {
+		const p = await createProvider();
+		await p.putObject(ROOT, "k/1.txt", Buffer.from("1"));
+		await p.putObject(ROOT, "k/2.txt", Buffer.from("2"));
+		await p.putObject(ROOT, "k/3.txt", Buffer.from("3"));
+		const res = await p.listObjects(ROOT, "k/", undefined, 2);
+		expect(res.objects).toHaveLength(2);
 		p.close();
 	});
 
