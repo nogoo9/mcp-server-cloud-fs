@@ -1,6 +1,7 @@
 // src/transports/ws.ts
 // WebSocket transport — Bun-native using Bun.serve() WebSocket upgrade.
-// Implements the SDK Transport interface over JSON-RPC WebSocket framing.
+// Implements the SDK Transport interface over JSON-RPC WebSocket framing
+// with shared Host/Origin/OAuth 2.1/Rate-limit preflight and per-message enforcement.
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type {
@@ -11,8 +12,21 @@ import type {
 	JSONRPCMessage,
 	MessageExtraInfo,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { ManagedTransport, TransportOptions } from "./index.js";
+import type { AuthContext } from "../auth/verifier.js";
+import type {
+	ManagedTransport,
+	SessionServerFactory,
+	TransportOptions,
+} from "./index.js";
 import { isBun } from "./index.js";
+import {
+	createPreflightMiddleware,
+	type PreflightMiddleware,
+} from "./middleware.js";
+import { createSecurityHeaders } from "./security-headers.js";
+
+const SESSION_SWEEP_INTERVAL_MS = 60_000;
+const MAX_CONSECUTIVE_THROTTLED = 10;
 
 /** Generate a UUID v7 session ID. Falls back to crypto.randomUUID() if uuidv7 is unavailable. */
 async function generateSessionId(): Promise<string> {
@@ -101,8 +115,41 @@ export class WebSocketServerTransport implements Transport {
 
 interface BunServer {
 	stop(closeActiveConnections?: boolean): void;
+	requestIP?(req: Request): { address: string } | null;
 	port: number;
 	hostname: string;
+}
+
+interface WsData {
+	sessionId: string;
+	authContext?: AuthContext;
+	rateLimitKey: string;
+}
+
+interface WsSessionEntry {
+	transport: WebSocketServerTransport;
+	ownedServer?: McpServer | undefined;
+	authContext?: AuthContext | undefined;
+	rateLimitKey: string;
+	consecutiveThrottled: number;
+	lastActivityAt: number;
+	connected: boolean;
+	pendingMessages: string[];
+}
+
+function logWsEvent(
+	event: string,
+	sessionId: string,
+	extra?: Record<string, unknown>,
+): void {
+	console.error(
+		JSON.stringify({
+			ts: new Date().toISOString(),
+			event,
+			sessionId,
+			...extra,
+		}),
+	);
 }
 
 export function createWsTransport(options: TransportOptions): ManagedTransport {
@@ -113,18 +160,48 @@ export function createWsTransport(options: TransportOptions): ManagedTransport {
 	}
 
 	let bunServer: BunServer | null = null;
-	let _mcpServer: McpServer | null = null;
-	const sessions = new Map<string, WebSocketServerTransport>();
+	let sweepTimer: ReturnType<typeof setInterval> | null = null;
+	let preflight: PreflightMiddleware | null = null;
+	let isReady = false;
+	const sessions = new Map<string, WsSessionEntry>();
 
-	interface WsData {
-		sessionId: string;
-	}
+	const maxBodyBytes = options.maxBodyBytes ?? 10_485_760;
+	const maxSessions = options.maxSessions ?? 100;
+	const idleTtlMs = options.sessionIdleTtlMs ?? 1_800_000;
 
 	return {
 		transport: null,
 
-		async start(server: McpServer) {
-			_mcpServer = server;
+		async start(serverOrFactory: McpServer | SessionServerFactory) {
+			preflight = createPreflightMiddleware(options);
+
+			let secHeaders: Record<string, string> = {};
+			if (options.enableSecurityHeaders) {
+				secHeaders = await createSecurityHeaders(
+					options.securityHeadersOptions,
+				);
+			}
+
+			sweepTimer = setInterval(() => {
+				const now = Date.now();
+				for (const [sid, entry] of sessions) {
+					if (now - entry.lastActivityAt > idleTtlMs) {
+						sessions.delete(sid);
+						void entry.transport.close().catch(() => {});
+						void entry.ownedServer?.close().catch(() => {});
+					}
+				}
+			}, SESSION_SWEEP_INTERVAL_MS);
+			if ("unref" in sweepTimer) {
+				(sweepTimer as NodeJS.Timeout).unref();
+			}
+
+			const finalize = (res: Response): Response => {
+				for (const [key, value] of Object.entries(secHeaders)) {
+					res.headers.set(key, value);
+				}
+				return res;
+			};
 
 			// biome-ignore lint/suspicious/noExplicitAny: Bun.serve generic typing requires any for the websocket data interface
 			bunServer = (Bun as any).serve({
@@ -134,90 +211,269 @@ export function createWsTransport(options: TransportOptions): ManagedTransport {
 				async fetch(
 					req: Request,
 					bunServerRef: {
-						upgrade(req: Request, opts: { data: WsData }): boolean;
+						upgrade(
+							req: Request,
+							opts: { data: WsData; headers?: Record<string, string> },
+						): boolean;
+						requestIP?(req: Request): { address: string } | null;
 					},
 				): Promise<Response | undefined> {
 					const url = new URL(req.url);
 
-					// Health checks
-					if (url.pathname === "/healthz") {
-						return new Response(JSON.stringify({ status: "ok" }), {
-							status: 200,
-							headers: { "Content-Type": "application/json" },
-						});
+					const pre = await preflight!.check({
+						method: req.method,
+						pathname: url.pathname,
+						hostHeader: req.headers.get("Host"),
+						originHeader: req.headers.get("Origin"),
+						authorizationHeader: req.headers.get("Authorization"),
+						secWebSocketProtocol: req.headers.get("Sec-WebSocket-Protocol"),
+						xForwardedFor: req.headers.get("X-Forwarded-For"),
+						xRealIp: req.headers.get("X-Real-IP"),
+						remoteAddress: bunServerRef.requestIP?.(req)?.address ?? null,
+						isWebSocketUpgrade: url.pathname === "/mcp",
+					});
+
+					if (pre.kind === "bypass") {
+						if (url.pathname === "/healthz") {
+							return finalize(
+								new Response(JSON.stringify({ status: "ok" }), {
+									status: 200,
+									headers: { "Content-Type": "application/json" },
+								}),
+							);
+						}
+						if (url.pathname === "/readyz") {
+							return finalize(
+								new Response(
+									JSON.stringify({ status: isReady ? "ready" : "starting" }),
+									{
+										status: isReady ? 200 : 503,
+										headers: { "Content-Type": "application/json" },
+									},
+								),
+							);
+						}
 					}
-					if (url.pathname === "/readyz") {
-						return new Response(JSON.stringify({ status: "ready" }), {
-							status: 200,
-							headers: { "Content-Type": "application/json" },
-						});
+
+					if (pre.kind === "response") {
+						return finalize(
+							new Response(pre.body ?? null, {
+								status: pre.status,
+								headers: pre.headers,
+							}),
+						);
 					}
+
+					const cors = pre.kind === "allow" ? pre.corsHeaders : {};
 
 					// WebSocket upgrade on /mcp
 					if (url.pathname === "/mcp") {
+						if (sessions.size >= maxSessions) {
+							return finalize(
+								new Response("Service Unavailable: Too many sessions", {
+									status: 503,
+									headers: cors,
+								}),
+							);
+						}
+
 						const sessionId = await generateSessionId();
+						const wsData: WsData = {
+							sessionId,
+							...(pre.kind === "allow" &&
+								pre.authContext && { authContext: pre.authContext }),
+							rateLimitKey:
+								pre.kind === "allow" ? pre.rateLimitKey : "ip:unknown",
+						};
+						// Echo ONLY "mcp" subprotocol — never echo bearer.<token> back to client
+						const upgradeHeaders =
+							pre.kind === "allow" && pre.wsSubprotocol
+								? { "Sec-WebSocket-Protocol": pre.wsSubprotocol }
+								: undefined;
 						const upgraded = bunServerRef.upgrade(req, {
-							data: { sessionId } satisfies WsData,
+							data: wsData,
+							...(upgradeHeaders && { headers: upgradeHeaders }),
 						});
 						if (!upgraded) {
-							return new Response("WebSocket upgrade failed", { status: 426 });
+							return finalize(
+								new Response("WebSocket upgrade failed", {
+									status: 426,
+									headers: cors,
+								}),
+							);
 						}
-						// Bun returns undefined on successful upgrade
 						return undefined;
 					}
 
-					return new Response("Not Found", { status: 404 });
+					return finalize(
+						new Response("Not Found", { status: 404, headers: cors }),
+					);
 				},
 
 				websocket: {
+					maxPayloadLength: maxBodyBytes,
+
 					// biome-ignore lint/suspicious/noExplicitAny: Bun ServerWebSocket generic data type
-					async open(ws: any) {
-						const { sessionId } = ws.data as WsData;
+					open(ws: any) {
+						const { sessionId, authContext, rateLimitKey } = ws.data as WsData;
 						const transport = new WebSocketServerTransport(sessionId);
 						transport.attachSocket(ws);
-						sessions.set(sessionId, transport);
-						await server.connect(transport);
+
+						const entry: WsSessionEntry = {
+							transport,
+							...(authContext && { authContext }),
+							rateLimitKey,
+							consecutiveThrottled: 0,
+							lastActivityAt: Date.now(),
+							connected: false,
+							pendingMessages: [],
+						};
+						sessions.set(sessionId, entry);
+
+						if (options.requestLogging) {
+							logWsEvent("ws_open", sessionId, {
+								...(authContext && { subject: authContext.subject }),
+							});
+						}
+
+						void (async () => {
+							let sessionServer: McpServer;
+							let owned = false;
+							if (typeof serverOrFactory === "function") {
+								sessionServer = await serverOrFactory({
+									sessionId,
+									...(authContext && {
+										subject: authContext.subject,
+										grantedScopes: authContext.grantedScopes,
+									}),
+								});
+								owned = true;
+							} else {
+								sessionServer = serverOrFactory;
+							}
+							entry.ownedServer = owned ? sessionServer : undefined;
+							await sessionServer.connect(transport);
+							entry.connected = true;
+							for (const queued of entry.pendingMessages) {
+								transport.handleMessage(queued);
+							}
+							entry.pendingMessages.length = 0;
+						})().catch((err) => {
+							console.error("WS session connect error:", err);
+							sessions.delete(sessionId);
+							try {
+								ws.close(1011, "Session initialization failed");
+							} catch {
+								// ignore close error
+							}
+						});
 					},
 
 					// biome-ignore lint/suspicious/noExplicitAny: Bun ServerWebSocket generic data type
-					message(ws: any, message: string | ArrayBuffer | Uint8Array) {
+					async message(ws: any, message: string | ArrayBuffer | Uint8Array) {
 						const { sessionId } = ws.data as WsData;
-						const transport = sessions.get(sessionId);
-						if (transport) {
-							const text =
-								typeof message === "string"
-									? message
-									: new TextDecoder().decode(message);
-							transport.handleMessage(text);
+						const entry = sessions.get(sessionId);
+						if (!entry) return;
+
+						// Per-message token expiration check
+						if (
+							entry.authContext?.exp !== undefined &&
+							Date.now() / 1000 >= entry.authContext.exp
+						) {
+							ws.close(4401, "Token expired");
+							return;
+						}
+
+						const text =
+							typeof message === "string"
+								? message
+								: new TextDecoder().decode(message);
+
+						// Per-message rate limiting
+						if (preflight) {
+							const rl = await preflight.checkWsMessageRate(entry.rateLimitKey);
+							if (!rl.allowed) {
+								entry.consecutiveThrottled++;
+								let msgId: unknown = null;
+								try {
+									const parsed = JSON.parse(text) as { id?: unknown };
+									if (parsed && typeof parsed === "object" && "id" in parsed) {
+										msgId = parsed.id;
+									}
+								} catch {
+									// ignore parse errors
+								}
+								ws.send(
+									JSON.stringify({
+										jsonrpc: "2.0",
+										id: msgId,
+										error: {
+											code: -32029,
+											message: "Rate limit exceeded",
+											data: {
+												retryAfterSeconds: Math.max(1, rl.retryAfterSeconds),
+											},
+										},
+									}),
+								);
+								if (entry.consecutiveThrottled >= MAX_CONSECUTIVE_THROTTLED) {
+									ws.close(1008, "Rate limit burst exceeded");
+								}
+								return;
+							}
+						}
+
+						entry.consecutiveThrottled = 0;
+						entry.lastActivityAt = Date.now();
+
+						if (entry.connected) {
+							entry.transport.handleMessage(text);
+						} else {
+							entry.pendingMessages.push(text);
 						}
 					},
 
 					// biome-ignore lint/suspicious/noExplicitAny: Bun ServerWebSocket generic data type
 					close(ws: any) {
 						const { sessionId } = ws.data as WsData;
-						const transport = sessions.get(sessionId);
-						if (transport) {
-							transport.handleClose();
+						const entry = sessions.get(sessionId);
+						if (entry) {
+							entry.transport.handleClose();
 							sessions.delete(sessionId);
+							if (entry.ownedServer) {
+								void entry.ownedServer.close().catch(() => {});
+							}
+						}
+						if (options.requestLogging) {
+							logWsEvent("ws_close", sessionId);
 						}
 					},
-
-					// Bun handles ping/pong automatically
 				},
 			}) as BunServer;
 
+			isReady = true;
 			console.error(
 				`cloud-fs-mcp WS (Bun) listening on ws://${bunServer.hostname}:${bunServer.port}/mcp`,
 			);
 		},
 
 		async stop() {
-			for (const [, transport] of sessions) {
-				await transport.close();
+			if (sweepTimer) {
+				clearInterval(sweepTimer);
+				sweepTimer = null;
+			}
+			for (const [, entry] of sessions) {
+				await entry.transport.close();
+				if (entry.ownedServer) {
+					await entry.ownedServer.close().catch(() => {});
+				}
 			}
 			sessions.clear();
+			preflight?.destroy();
+			preflight = null;
 			bunServer?.stop(true);
 			bunServer = null;
+			isReady = false;
 		},
 	};
 }

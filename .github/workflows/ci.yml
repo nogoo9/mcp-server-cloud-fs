@@ -20,7 +20,7 @@ jobs:
         run: bun install
 
       - name: Security audit (runtime dependencies)
-        run: bun audit --prod --audit-level=critical
+        run: bun audit --prod --audit-level=high --ignore=GHSA-hmw2-7cc7-3qxx
 
       - name: Lint
         run: bun run lint
@@ -30,6 +30,9 @@ jobs:
 
       - name: Build
         run: bun run build && bun run build:app
+
+      - name: Node.js CLI smoke check
+        run: node dist/index.js --version && node dist/index.js memory mem://ci-smoke --health-check
 
       - name: Unit tests
         run: bun run test

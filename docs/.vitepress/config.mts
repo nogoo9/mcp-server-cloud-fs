@@ -28,6 +28,7 @@ const architectureSidebar = [
 			{ text: "13. AI-Native Tools", link: "/designs/13-ai-native-tools" },
 			{ text: "14. ETag Concurrency", link: "/designs/14-etag-concurrency" },
 			{ text: "15. Patch File", link: "/designs/15-patch-file" },
+			{ text: "16. Hardening & v1.0.0 Architecture", link: "/designs/16-hardening-and-v1-architecture" },
 		],
 	},
 ];
@@ -35,7 +36,7 @@ const architectureSidebar = [
 export default defineConfig({
 	title: "Cloud FS MCP Server",
 	description:
-		"Cloud replacement for mcp-server-filesystem — 30 tools for S3, Azure Blob, and GCS with OAuth 2.1, VFS, and multi-transport support",
+		"Cloud replacement for mcp-server-filesystem — 31 tools for S3, Azure Blob, and GCS with OAuth 2.1, VFS, and multi-transport support",
 	base: process.env.VITEPRESS_BASE || "/mcp-server-cloud-fs/",
 
 	lastUpdated: true,
@@ -59,7 +60,7 @@ export default defineConfig({
 			{
 				property: "og:description",
 				content:
-					"Cloud replacement for mcp-server-filesystem with 30 tools, OAuth 2.1, and multi-transport support",
+					"Cloud replacement for mcp-server-filesystem with 31 tools, OAuth 2.1, and multi-transport support",
 			},
 		],
 	],
@@ -94,6 +95,7 @@ export default defineConfig({
 					text: "What's New",
 					collapsed: false,
 					items: [
+						{ text: "v1.0.0", link: "/guide/whats-new-v1.0.0" },
 						{ text: "v0.7.0", link: "/guide/whats-new-v0.7.0" },
 						{ text: "v0.6.0", link: "/guide/whats-new" },
 					],

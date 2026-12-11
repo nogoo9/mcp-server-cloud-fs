@@ -8,10 +8,10 @@
  *
  * ## Categories
  *
- * - **Core** — {@link VirtualFS}, {@link createMcpServer}, {@link ServerContext}
+ * - **Core** — {@link VirtualFS}, {@link createAppKernel}, {@link createSessionMcpServer}, {@link createMcpServer}, {@link ServerContext}
  * - **Providers** — {@link S3Provider}, {@link AzureProvider}, {@link GcsProvider}, {@link MemoryProvider}, {@link SqliteProvider}
  * - **Cache** — {@link MemoryStore}, {@link FilesystemStore}, {@link PassThroughCache}, {@link createRedisStore}
- * - **Auth** — {@link ExternalTokenVerifier}, {@link EnterpriseAuthVerifier}, {@link SCOPES}
+ * - **Auth** — {@link ExternalTokenVerifier}, {@link buildAuthContext}, {@link AuthContext}, {@link SCOPES}
  * - **Transports** — {@link createTransport}, {@link WebSocketServerTransport}
  * - **Shell** — {@link executeShell}
  * - **Utilities** — {@link parseUri}, {@link resolveToolPath}, {@link toCacheKey}, {@link inferContentType}
@@ -20,10 +20,12 @@
  */
 
 export type { Scope } from "./auth/scopes.js";
-// Auth (v0.4.0)
+// Auth
 export {
 	ALL_SCOPES,
+	extractGrantedScopes,
 	getRequiredScope,
+	getRequiredScopes,
 	getToolsForScopes,
 	hasScope,
 	parseScopes,
@@ -31,12 +33,12 @@ export {
 	shouldRegisterTool,
 } from "./auth/scopes.js";
 export type {
-	EnterpriseAuthOptions,
+	AuthContext,
 	TokenClaims,
 	VerifierOptions,
 } from "./auth/verifier.js";
 export {
-	EnterpriseAuthVerifier,
+	buildAuthContext,
 	ExternalTokenVerifier,
 	extractBearerToken,
 } from "./auth/verifier.js";
@@ -66,9 +68,9 @@ export {
 	sanitizeContent,
 } from "./middleware/dlp.js";
 export type { RateLimiter, RateLimitResult } from "./middleware/rate-limit.js";
-// Middleware (v0.4.0)
 export {
 	createRateLimiter,
+	DEFAULT_MAX_BUCKETS,
 	InMemoryRateLimiter,
 } from "./middleware/rate-limit.js";
 // Utilities
@@ -87,17 +89,28 @@ export { MemoryProvider } from "./providers/memory.js";
 export { MultiProvider } from "./providers/multi.js";
 export { S3Provider } from "./providers/s3.js";
 export { SqliteProvider } from "./providers/sqlite.js";
-export type { ServerContext } from "./server.js";
-export { createMcpServer } from "./server.js";
+export type { AppKernel, ServerContext, SessionAuth } from "./server.js";
+export {
+	createAppKernel,
+	createMcpServer,
+	createSessionMcpServer,
+} from "./server.js";
 export { executeShell } from "./tools/shell/index.js";
 export type { ShellCommandHandler, ShellContext } from "./tools/shell/types.js";
 export type {
 	ManagedTransport,
+	SessionServerFactory,
 	TransportOptions,
 	TransportType,
 } from "./transports/index.js";
-// Transports (v0.4.0)
+// Transports
 export { createTransport, isBun } from "./transports/index.js";
+export type {
+	PreflightMiddleware,
+	PreflightRequest,
+	PreflightResult,
+} from "./transports/middleware.js";
+export { createPreflightMiddleware } from "./transports/middleware.js";
 export { WebSocketServerTransport } from "./transports/ws.js";
 // VFS
 export type { VfsStat } from "./vfs.js";

@@ -1,6 +1,7 @@
 // src/tools/shell/types.ts
 // Types shared by all shell command handlers.
 
+import type { Scope } from "../../auth/scopes.js";
 import type { ParsedRoot } from "../../providers/interface.js";
 import type { VirtualFS } from "../../vfs.js";
 
@@ -16,6 +17,8 @@ export interface ShellContext {
 	grepMaxObjects?: number | undefined;
 	/** Per-file byte limit for grep reads (defaults to 5 MB). */
 	grepMaxFileBytes?: number | undefined;
+	/** Granted OAuth scopes for enforcing per-command least privilege. */
+	grantedScopes?: readonly Scope[] | undefined;
 }
 
 /**

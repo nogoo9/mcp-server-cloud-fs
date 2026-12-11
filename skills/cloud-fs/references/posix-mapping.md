@@ -48,7 +48,7 @@ context.
 | User says | Tool | Notes |
 |---|---|---|
 | `grep pattern file` | `grep_file` | Single file, returns matching lines with line numbers |
-| `grep -r pattern dir/` | `grep_files` | Recursive — capped at `--grep-max-objects` per call (default 1000) |
+| `grep -r pattern dir/` | `grep_files` | Recursive — capped at `--grep-max-objects` per call (default 100) |
 | `grep -i`, `-w`, `-v` etc. | `grep_file` / `grep_files` | Pattern is regex; use `(?i)` for case-insensitive |
 | `find -name X | xargs grep Y` | `grep_files` with a path filter | One call |
 | counting lines / `wc -l` of grep output | `grep_files` then count returned matches | No separate `wc` |

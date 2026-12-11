@@ -14,6 +14,14 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 | `memory` | `mem://name` | In-memory (ephemeral, for demos) |
 | `sqlite` | `sqlite://name` | SQLite (persistent local) |
 
+## General
+
+| Flag | Default | Description |
+|---|---|---|
+| `-h`, `--help` | — | Show help message and exit (`0`) |
+| `-v`, `--version` | — | Print package version and exit (`0`) |
+| `--health-check` | `false` | Verify root connectivity/credentials and exit (`0` / `1`) |
+
 ## Transport & Network
 
 | Flag | Default | Description |
@@ -21,23 +29,24 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 | `--transport <stdio\|http\|ws>` | `stdio` | Transport protocol |
 | `--port <number>` | `3000` | Listen port (http/ws only) |
 | `--host <address>` | `127.0.0.1` | Bind address (http/ws only) |
+| `--allowed-hosts <hosts>` | — | Extra `Host` headers permitted on loopback binds (repeatable or comma-separated) |
+| `--trust-proxy` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` for rate limiting |
+| `--max-body-bytes <bytes>` | `10485760` | Max HTTP JSON body or WS payload size in bytes (`1024..104857600`) |
 
 ## Authentication
 
 | Flag | Default | Description |
 |---|---|---|
-| `--auth <none\|builtin\|external>` | `none` | Auth mode (http/ws only) |
-| `--auth-issuer <url>` | — | OAuth issuer URL (builtin mode) |
-| `--auth-jwks-uri <url>` | — | JWKS URI (external mode) |
+| `--auth <none\|external>` | `none` | Auth mode (http/ws only) |
+| `--auth-issuer <url>` | — | Expected OAuth 2.1 issuer URL (required with `--auth external`) |
+| `--auth-jwks-uri <url>` | — | JWKS URI for external JWT verification (required with `--auth external`) |
 | `--auth-audience <string>` | — | Expected token audience (external mode) |
-| `--auth-client-credentials` | `false` | Enable Client Credentials ext-auth flow |
-| `--auth-enterprise-idp <url>` | — | Enable Enterprise-Managed Authorization |
 
 ## Production & Hardening
 
 | Flag | Default | Description |
 |---|---|---|
-| `--cors-origin <origin>` | — | Allowed CORS origin (repeatable) |
+| `--cors-origin <origin>` | — | Allowed CORS / WS origin (repeatable; empty = localhost-only default-deny) |
 | `--rate-limit <req/min>` | `0` (off) | Rate limit per client |
 | `--rate-limit-burst <n>` | `10` | Burst allowance |
 | `--security-headers` | `false` | Enable [nosecone](https://github.com/arcjet/arcjet-js/tree/main/nosecone) security headers |
@@ -57,7 +66,7 @@ cloud-fs-mcp <provider> <root-uri> [root-uri...] [options]
 | `--cache-ttl <seconds>` | `60` | Cache TTL in seconds |
 | `--sync-debounce <ms>` | `2000` | Write flush delay in ms |
 | `--cache-dir <path>` | — | Directory for fs cache store |
-| `--no-cache` | — | Bypass cache entirely (pass-through mode) |
+| `--no-cache` | `false` | Bypass cache entirely (stateless pass-through mode) |
 | `--gcs-endpoint <url>` | — | Custom endpoint for GCS |
 | `--sqlite-db <path>` | — | SQLite database file path |
 | `--ca-file <path>` | — | PEM CA bundle for TLS verification (S3-compatible endpoints + Redis) |
@@ -70,21 +79,21 @@ The interactive shell is a separate binary that provides a POSIX-like terminal f
 cloud-fs <provider> <root-uri> [options]
 ```
 
-It supports all the same **Storage & Cache** and **TLS** flags as `cloud-fs-mcp`.
+It supports the same **General** (`--help`, `--version`, `--health-check`), **Storage & Cache**, and **TLS** flags as `cloud-fs-mcp`.
 
 | Flag | Default | Description |
 |---|---|---|
+| `--enable-delete` | `false` | Enable `rm` and `mv` shell commands |
 | `--seed-demo` | `false` | Seed VFS with sample files (demo only) |
-| `--no-history` | `false` | Disable persistent command history |
 
 ## Tools
 
 | Flag | Default | Description |
 |---|---|---|
-| `--enable-delete` | `false` | Enable the `delete_file` tool |
-| `--enable-shell` | `false` | Enable the `shell` tool |
-| `--enable-dlp` | `false` | Enable DLP content sanitization (redacts secrets/PII from tool responses) |
-| `--grep-max-objects <n>` | `1000` | Max objects `grep_files` scans per call |
+| `--enable-delete` | `false` | Enable destructive tools (`delete_file` and `move_file`) |
+| `--enable-shell` | `false` | Enable the `shell` and `shell_app` tools |
+| `--enable-dlp` | `false` | Enable DLP content sanitization (redacts secrets/PII from responses and audit logs) |
+| `--grep-max-objects <n>` | `100` | Max objects `grep_files` scans per call (`1..100000`) |
 
 ## TLS & Custom CA
 
@@ -124,4 +133,3 @@ Use `NODE_EXTRA_CA_CERTS` when you want a single CA to cover multiple connection
 ::: info
 Credentials are always sourced from SDK credential chains — never CLI flags. See [Provider Setup](/guide/providers) for details.
 :::
-

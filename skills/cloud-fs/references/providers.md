@@ -201,10 +201,10 @@ Uses `bun:sqlite` under Bun, falls back to `better-sqlite3` on Node.js
 
 | Flag | Effect |
 |---|---|
-| `--enable-delete` | Adds the `delete_file` tool (otherwise `rm`-equivalent is unavailable) |
+| `--enable-delete` | Adds `delete_file` and `move_file` (otherwise `rm`/`mv`-equivalents are unavailable) |
 | `--enable-shell` | Adds a `shell` tool for full POSIX commands (only useful when the MCP client supports it; Claude Code does not currently expose it) |
 | `--seed-demo` | Pre-populates the VFS — only meaningful with the `memory` provider |
-| `--grep-max-objects <n>` | Raises the grep_files scan cap (default 1000) |
+| `--grep-max-objects <n>` | Raises the grep_files scan cap (default 100) |
 
 Append these to the `args` list when the user explicitly asks for them.
 Mention the safety implication if you're enabling `delete_file` for

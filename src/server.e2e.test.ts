@@ -352,10 +352,12 @@ function defineE2eSuite(
 				"search_files",
 				"grep_files",
 				"edit_file",
-				"move_file",
+				"copy_file",
 			]) {
 				expect(names).toContain(n);
 			}
+			expect(names).not.toContain("move_file");
+			expect(names).not.toContain("delete_file");
 		});
 	});
 }

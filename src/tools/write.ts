@@ -1,5 +1,6 @@
 // src/tools/write.ts
 
+import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { resolveToolPath } from "../path-utils.js";
@@ -16,7 +17,12 @@ export async function handleWriteFile(
 		const { root, key } = resolveToolPath(ctx.roots, args.path);
 		const buffer = Buffer.from(args.content, "utf8");
 		await ctx.vfs.put(root, key, buffer);
-		return ok(`Successfully wrote to ${args.path}`);
+		const stat = await ctx.vfs.stat(root, key).catch(() => undefined);
+		const etag =
+			stat?.etag ?? createHash("sha256").update(buffer).digest("hex");
+		return ok(
+			`Successfully wrote ${args.path} (${buffer.length} bytes, etag: ${etag})`,
+		);
 	} catch (e) {
 		return err((e as Error).message);
 	}
@@ -39,10 +45,16 @@ export async function handleEditFile(
 		const original = buffer.toString("utf8");
 		let content = original;
 
-		// Optimistic concurrency: check etag before editing
+		// Optimistic concurrency: check etag before editing (fail closed if ETag is unavailable)
 		if (args.expected_etag) {
 			const stat = await ctx.vfs.stat(root, key);
-			if (stat.etag && stat.etag !== args.expected_etag) {
+			if (stat.etag === undefined) {
+				return err(
+					`expected_etag requires an object ETag, but none is available for ${args.path}. ` +
+						`Call get_file_info to inspect ETag availability or omit expected_etag to overwrite unconditionally.`,
+				);
+			}
+			if (stat.etag !== args.expected_etag) {
 				return {
 					isError: true,
 					content: [

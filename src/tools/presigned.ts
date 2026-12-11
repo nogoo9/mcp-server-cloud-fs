@@ -3,28 +3,18 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { SCOPES, type Scope } from "../auth/scopes.js";
 import { resolveToolPath } from "../path-utils.js";
 import type { ParsedRoot, StorageProvider } from "../providers/interface.js";
 import type { VirtualFS } from "../vfs.js";
+import { err, ok, type TextToolResult } from "./types.js";
 
 type Ctx = {
 	vfs: VirtualFS;
 	roots: ParsedRoot[];
 	provider: StorageProvider;
+	grantedScopes?: readonly Scope[] | undefined;
 };
-
-type TextToolResult = {
-	content: [{ type: "text"; text: string }];
-	isError?: boolean;
-};
-
-function ok(text: string): TextToolResult {
-	return { content: [{ type: "text", text }] };
-}
-
-function err(text: string): TextToolResult {
-	return { isError: true, content: [{ type: "text", text }] };
-}
 
 /** Maximum presigned URL validity: 24 hours. */
 const MAX_EXPIRES_IN = 86_400;
@@ -38,6 +28,17 @@ export async function handleGetPresignedUrl(
 	ctx: Ctx,
 ): Promise<TextToolResult> {
 	try {
+		if (args.operation === "put" && ctx.grantedScopes !== undefined) {
+			const canWrite =
+				ctx.grantedScopes.includes(SCOPES.WRITE) ||
+				ctx.grantedScopes.includes(SCOPES.ADMIN);
+			if (!canWrite) {
+				return err(
+					'Insufficient scope: cloud-fs:write required for operation "put"',
+				);
+			}
+		}
+
 		if (!ctx.provider.getPresignedUrl) {
 			return err(
 				"Presigned URLs are not supported by this storage provider. " +

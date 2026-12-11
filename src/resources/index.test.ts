@@ -212,4 +212,68 @@ describe("registerResources", () => {
 			await close();
 		}
 	});
+
+	it("enforces cloud-fs:read for files and cloud-fs:search for directory/root listings", async () => {
+		const { ctx, provider, root } = await createCtx("pub");
+		await provider.putObject(root, "pub/readme.txt", Buffer.from("hello"));
+
+		// Read-only session can read files but NOT directory/root listings
+		const readOnlyServer = await createMcpServer({
+			...ctx,
+			grantedScopes: ["cloud-fs:read"],
+		});
+		const ro = await connectClient(readOnlyServer);
+		try {
+			const fileRes = await ro.client.readResource({
+				uri: "cloud-fs://mem://res-test/pub/readme.txt",
+			});
+			expect((fileRes.contents[0] as { text: string }).text).toBe("hello");
+
+			await expect(
+				ro.client.readResource({ uri: "cloud-fs://mem://res-test/pub/" }),
+			).rejects.toThrow("Insufficient scope: cloud-fs:search required");
+		} finally {
+			await ro.close();
+		}
+
+		// Search-only session can list directories/roots but NOT read file contents
+		const searchOnlyServer = await createMcpServer({
+			...ctx,
+			grantedScopes: ["cloud-fs:search"],
+		});
+		const so = await connectClient(searchOnlyServer);
+		try {
+			const dirRes = await so.client.readResource({
+				uri: "cloud-fs://mem://res-test/pub/",
+			});
+			expect(dirRes.contents).toHaveLength(1);
+
+			await expect(
+				so.client.readResource({
+					uri: "cloud-fs://mem://res-test/pub/readme.txt",
+				}),
+			).rejects.toThrow("Insufficient scope: cloud-fs:read required");
+		} finally {
+			await so.close();
+		}
+
+		// Admin session can access both
+		const adminServer = await createMcpServer({
+			...ctx,
+			grantedScopes: ["cloud-fs:admin"],
+		});
+		const adm = await connectClient(adminServer);
+		try {
+			await expect(
+				adm.client.readResource({ uri: "cloud-fs://mem://res-test/pub/" }),
+			).resolves.toBeDefined();
+			await expect(
+				adm.client.readResource({
+					uri: "cloud-fs://mem://res-test/pub/readme.txt",
+				}),
+			).resolves.toBeDefined();
+		} finally {
+			await adm.close();
+		}
+	});
 });

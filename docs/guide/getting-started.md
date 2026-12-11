@@ -28,10 +28,10 @@ npx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket
 Deploy as a remote server with Streamable HTTP:
 
 ```bash
-# Bun (zero Express dependency)
+# Bun
 bunx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket --transport http --port 3000
 
-# Node.js (requires express peer dep)
+# Node.js (native node:http — zero Express dependency)
 npx @nogoo9/mcp-server-cloud-fs s3 s3://my-bucket --transport http --port 3000
 ```
 

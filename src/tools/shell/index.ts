@@ -3,6 +3,7 @@
 
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { SCOPES, type Scope } from "../../auth/scopes.js";
 import type { ParsedRoot } from "../../providers/interface.js";
 import type { VirtualFS } from "../../vfs.js";
 import { parseCommandList } from "./parser.js";
@@ -20,6 +21,7 @@ type Ctx = {
 	enableDelete?: boolean;
 	grepMaxObjects?: number;
 	grepMaxFileBytes?: number;
+	grantedScopes?: readonly Scope[];
 };
 
 type TextToolResult = {
@@ -33,6 +35,88 @@ function ok(text: string): TextToolResult {
 
 function err(text: string): TextToolResult {
 	return { isError: true, content: [{ type: "text", text }] };
+}
+
+const COMMAND_SCOPES: Record<string, readonly Scope[]> = {
+	echo: [],
+	cat: [SCOPES.READ],
+	head: [SCOPES.READ],
+	tail: [SCOPES.READ],
+	wc: [SCOPES.READ],
+	diff: [SCOPES.READ],
+	jq: [SCOPES.READ],
+	stat: [SCOPES.READ],
+	ls: [SCOPES.SEARCH],
+	find: [SCOPES.SEARCH],
+	du: [SCOPES.SEARCH],
+	cd: [SCOPES.SEARCH],
+	tee: [SCOPES.WRITE],
+	mkdir: [SCOPES.WRITE],
+	touch: [SCOPES.WRITE],
+	cp: [SCOPES.READ, SCOPES.WRITE],
+	mv: [SCOPES.WRITE, SCOPES.DELETE],
+	rm: [SCOPES.DELETE],
+};
+
+function assertShellScopes(
+	grantedScopes: readonly Scope[] | undefined,
+	required: readonly Scope[],
+	label: string,
+): void {
+	if (grantedScopes === undefined) return;
+	if (grantedScopes.includes(SCOPES.ADMIN)) return;
+	for (const scope of required) {
+		if (!grantedScopes.includes(scope)) {
+			throw new Error(`Insufficient scope: ${scope} required for ${label}`);
+		}
+	}
+}
+
+function getGrepRequiredScopes(args: string[], ctx: ShellContext): Scope[] {
+	let recursive = false;
+	const positional: string[] = [];
+
+	for (const arg of args) {
+		if (arg.startsWith("-") && arg.length > 1 && !arg.startsWith("--")) {
+			if (arg.includes("r") || arg.includes("R")) {
+				recursive = true;
+			}
+		} else {
+			positional.push(arg);
+		}
+	}
+
+	if (positional.length <= 1) {
+		return [];
+	}
+	if (recursive) {
+		return [SCOPES.SEARCH];
+	}
+
+	const pathArg = positional[1]!;
+	if (pathArg.endsWith("/") || ctx.roots.some((r) => r.uri === pathArg)) {
+		return [SCOPES.SEARCH];
+	}
+	try {
+		const { root, key } = resolveShellPath(ctx.roots, pathArg, ctx.cwd);
+		if (key === "" || key === root.prefix) {
+			return [SCOPES.SEARCH];
+		}
+	} catch {
+		// Fall through to READ so normal path confinement error surfaces
+	}
+	return [SCOPES.READ];
+}
+
+function getCommandRequiredScopes(
+	command: string,
+	args: string[],
+	ctx: ShellContext,
+): readonly Scope[] {
+	if (command === "grep") {
+		return getGrepRequiredScopes(args, ctx);
+	}
+	return COMMAND_SCOPES[command] ?? [];
 }
 
 /**
@@ -103,6 +187,28 @@ async function executePipeline(
 	pipeline: import("./parser.js").ParsedPipeline,
 	ctx: ShellContext,
 ): Promise<string> {
+	// Pre-flight scope checks for redirections and stages
+	if (pipeline.inputRedirect) {
+		assertShellScopes(
+			ctx.grantedScopes,
+			[SCOPES.READ],
+			"input redirection '<'",
+		);
+	}
+	if (pipeline.outputRedirect) {
+		const redirectScopes =
+			pipeline.outputRedirect.mode === "append"
+				? [SCOPES.READ, SCOPES.WRITE]
+				: [SCOPES.WRITE];
+		assertShellScopes(
+			ctx.grantedScopes,
+			redirectScopes,
+			pipeline.outputRedirect.mode === "append"
+				? "append redirection '>>'"
+				: "output redirection '>'",
+		);
+	}
+
 	// Handle input redirection: read file content as initial stdin
 	let stdin: string | null = null;
 	if (pipeline.inputRedirect) {
@@ -122,6 +228,11 @@ async function executePipeline(
 		if (!handler) {
 			throw new Error(`shell: command not found — ${stage.command}`);
 		}
+		assertShellScopes(
+			ctx.grantedScopes,
+			getCommandRequiredScopes(stage.command, stage.args, ctx),
+			`shell command '${stage.command}'`,
+		);
 		output = await handler(stage.args, ctx, output);
 	}
 
@@ -165,6 +276,7 @@ export async function handleShell(
 			enableDelete: ctx.enableDelete,
 			grepMaxObjects: ctx.grepMaxObjects,
 			grepMaxFileBytes: ctx.grepMaxFileBytes,
+			grantedScopes: ctx.grantedScopes,
 		};
 		const result = await executeShell(args.command, shellCtx);
 		return ok(result);
