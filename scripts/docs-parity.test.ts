@@ -28,17 +28,21 @@ function countRegisteredToolsInSource(): number {
 	return count;
 }
 
-describe("v1.0.0 documentation & manifest parity", () => {
-	it("keeps package.json and server.json versions synchronized at 1.0.0", () => {
+describe("documentation & manifest parity", () => {
+	it("keeps package.json and server.json versions synchronized and within MCP Registry schema limits", () => {
 		const pkg = JSON.parse(read("package.json")) as { version: string };
 		const srv = JSON.parse(read("server.json")) as {
+			name: string;
 			version: string;
 			packages: Array<{ version: string; description?: string }>;
 			description: string;
 		};
-		expect(pkg.version).toBe("1.0.0");
+		expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
 		expect(srv.version).toBe(pkg.version);
 		expect(srv.packages[0]?.version).toBe(pkg.version);
+		expect(srv.name).toMatch(/^[a-zA-Z0-9.-]+\/[a-zA-Z0-9._-]+$/);
+		expect(srv.description.length).toBeGreaterThanOrEqual(1);
+		expect(srv.description.length).toBeLessThanOrEqual(100);
 	});
 
 	it("matches documented tool count to registered MCP tools and TOOL_SCOPES_MAP", () => {
